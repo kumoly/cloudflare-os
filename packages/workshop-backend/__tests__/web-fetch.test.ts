@@ -129,6 +129,86 @@ describe("webFetch document conversion", () => {
     ) as unknown as typeof globalThis.fetch;
   }
 
+  it.each(["text/html", "application/xhtml+xml"])("extracts %s locally without Workers AI", async (mime) => {
+    mockResponse(`<!doctype html><html><head><title>Hidden title</title><style>secret-style</style></head>
+      <body><nav><a href="/nav">Navigation</a></nav><script>secret-script</script>
+      <svg><text>secret-svg</text></svg><div hidden><p>hidden text</p></div>
+      <div aria-hidden="true">aria hidden</div><main><h1>Reader &amp; evidence</h1>
+      <p>Original &copy; text, &lt;script&gt;literal&lt;/script&gt;.</p>
+      <p><a href="../source?q=one&amp;lang=en">Source</a> and <a href="javascript:alert(1)">unsafe link</a></p>
+      <ul><li>First fact</li><li>Second fact</li></ul>
+      <table><tr><th>Year</th><th>Value</th></tr><tr><td>2026</td><td>42</td></tr></table>
+      </main></body></html>`, mime);
+    const result = await webFetch({ gateway: null }, { url: "https://example.com/docs/page" });
+    expect(result.body).toContain("# Reader & evidence");
+    expect(result.body).toContain("Original © text, <script>literal</script>.");
+    expect(result.body).toContain("[Source](<https://example.com/source?q=one&lang=en>)");
+    expect(result.body).toContain("unsafe link");
+    expect(result.body).toContain("- First fact");
+    expect(result.body).toContain("- Second fact");
+    expect(result.body).toContain("| Year | Value |");
+    expect(result.body).toContain("| 2026 | 42 |");
+    expect(result.body).not.toMatch(/Hidden title|secret-|Navigation|hidden text|aria hidden|javascript:/);
+    expect(result.truncated).toBe(false);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("budgets local HTML output after removing a large script", async () => {
+    mockResponse(`<script>${"x".repeat(40_000)}</script><p>Readable article body</p>`, "text/html");
+    const result = await webFetch({ gateway: null }, { url: "https://example.com/", maxBytes: 32 });
+    expect(result.body).toBe("Readable article body");
+    expect(result.truncated).toBe(false);
+  });
+
+  it("caps extracted text and does not split a surrogate pair", async () => {
+    mockResponse("<p>abc😀rest</p>", "text/html");
+    const result = await webFetch({ gateway: null }, { url: "https://example.com/", maxBytes: 4 });
+    expect(result.body).toBe("abc");
+    expect(result.truncated).toBe(true);
+  });
+
+  it("reports the local HTML input limit even when the extracted output is short", async () => {
+    mockResponse(`<p>Start</p><script>${"x".repeat(5 * 1024 * 1024)}</script><p>Too late</p>`, "text/html");
+    const result = await webFetch({ gateway: null }, { url: "https://example.com/", maxBytes: 32 });
+    expect(result.body).toBe("Start");
+    expect(result.truncated).toBe(true);
+  });
+
+  it("retains raw HTML and its original input cap without Workers AI", async () => {
+    mockResponse("<script>keep raw</script><p>Body</p>", "text/html");
+    const result = await webFetch({ gateway: null }, { url: "https://example.com/", raw: true, maxBytes: 12 });
+    expect(result.body).toBe("<script>keep");
+    expect(result.truncated).toBe(true);
+  });
+
+  it.each(["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"])(
+    "fails explicitly for %s without a converter", async (mime) => {
+      mockResponse(new Uint8Array([0x50, 0x4b, 0, 0xff]), mime);
+      await expect(webFetch({ gateway: null }, { url: "https://example.com/document" }))
+        .rejects.toThrow(/Document conversion is unavailable.*WORKERS_AI/);
+    },
+  );
+
+  it("applies Content-Signal before local HTML extraction", async () => {
+    globalThis.fetch = vi.fn(async () => new Response("<p>Restricted</p>", {
+      headers: { "content-type": "text/html", "content-signal": "ai-input=no" },
+    }));
+    await expect(webFetch({ gateway: null }, { url: "https://example.com/" }))
+      .rejects.toThrow(/Content-Signal/);
+  });
+
+  it("checks redirect hosts and uses the final URL for local links", async () => {
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "/docs/page" } }))
+      .mockResolvedValueOnce(new Response('<a href="source">Evidence</a>', { headers: { "content-type": "text/html" } }));
+    const env = { gateway: null, allowedHosts: new Set(["example.com"]) };
+    const result = await webFetch(env, { url: "https://example.com/" });
+    expect(result.body).toBe("[Evidence](<https://example.com/docs/source>)");
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 302, headers: { location: "https://other.example/" } }));
+    await expect(webFetch(env, { url: "https://example.com/" })).rejects.toThrow(/not allowed/);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("hands HTML responses to env.AI.toMarkdown", async () => {
     mockResponse("<h1>Title</h1><p>Body</p>", "text/html; charset=utf-8");
 

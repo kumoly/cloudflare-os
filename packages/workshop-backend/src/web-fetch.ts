@@ -8,7 +8,8 @@
 // `env.WORKERS_AI.toMarkdown()` utility, which handles HTML, PDF, DOCX, XLSX/XLS, ODT/ODS,
 // CSV, XML, and Apple Numbers documents. Image conversion is intentionally NOT exposed here
 // because it uses paid Workers AI models. Plain-text, JSON, and other unknown content types
-// pass through unconverted.
+// pass through unconverted. Without Workers AI, HTML uses the local reader; other supported
+// documents fail explicitly rather than returning binary content as text.
 //
 // SSRF protection: relies on workerd's post-DNS-lookup IP address filtering. The
 // `global_fetch_strictly_public` compatibility flag (set in wrangler.jsonc) restricts
@@ -20,13 +21,14 @@
 // only takes effect in production -- an acceptable tradeoff for dev.
 
 import type { AiGatewayConfig } from "./ai-gateway";
+import { htmlToReadableText } from "./web-fetch-html";
 
 /**
  * The bits of the Workers AI binding and gateway config that `webFetch` needs. Kept narrow
  * so the caller can pass a stub in tests without constructing a full Cloudflare.Env.
  */
 export type WebFetchEnv = {
-  ai: Ai;
+  ai?: Ai;
   gateway: AiGatewayConfig | null;
   /**
    * The only hosts the fetch may reach, redirects included, or undefined for any public host. Set
@@ -41,7 +43,8 @@ export type WebFetchInput = {
   /**
    * If true, return the exact response bytes (decoded as UTF-8) without any document
    * conversion. If false or omitted, supported document formats (HTML, PDF, DOCX, ...) are
-   * converted to Markdown via env.WORKERS_AI.toMarkdown().
+   * converted to Markdown via env.WORKERS_AI.toMarkdown(). Without that binding, HTML is
+   * extracted locally; other supported document formats require a configured converter.
    */
   raw?: boolean;
   /** Caller-requested cap on body length (characters). Server enforces its own hard cap on top. */
@@ -280,6 +283,13 @@ async function convertToMarkdown(
     return null;
   }
 
+  if (!env.ai) {
+    if (mime === "text/html" || mime === "application/xhtml+xml") {
+      return htmlToReadableText(decodeUtf8(bytes), url);
+    }
+    throw new Error(`Document conversion is unavailable for ${mime}: WORKERS_AI is not configured.`);
+  }
+
   // Build a name from the URL path so toMarkdown's format detection has a hint.
   const pathBasename = url.pathname.split("/").filter(Boolean).pop() || "document";
 
@@ -388,7 +398,14 @@ export async function webFetch(
     );
   }
 
-  const { bytes, truncated } = await readBodyCapped(response, maxBytes);
+  // A page's scripts/head can exceed the output budget before any readable text appears.
+  // Only the local HTML reader separates the bounded input budget from the requested output cap.
+  const mime = baseContentType(contentType);
+  const localHtml = !input.raw && !env.ai &&
+    (mime === "text/html" || mime === "application/xhtml+xml");
+  const { bytes, truncated: inputTruncated } = await readBodyCapped(
+    response, localHtml ? HARD_MAX_BYTES : maxBytes,
+  );
 
   let body: string;
   if (input.raw) {
@@ -396,6 +413,14 @@ export async function webFetch(
   } else {
     const md = await convertToMarkdown(env, bytes, contentType, finalUrl);
     body = md !== null ? md : decodeUtf8(bytes);
+  }
+
+  let truncated = inputTruncated;
+  if (localHtml && body.length > maxBytes) {
+    // Avoid returning half of a UTF-16 surrogate pair.
+    const last = body.charCodeAt(maxBytes - 1);
+    body = body.slice(0, last >= 0xd800 && last <= 0xdbff ? maxBytes - 1 : maxBytes);
+    truncated = true;
   }
 
   return {
