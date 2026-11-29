@@ -183,6 +183,11 @@ test("worker entries carry the deploy contract", () => {
   assert.equal(websearch.singleton, true);
   assert.deepEqual(websearch.inputs, []);
   assert.deepEqual(websearch.bindings, [{ type: "ai", name: "AI" }]);
+  const duckduckgo = workers["gatekeeper-duckduckgo"];
+  assert.equal(duckduckgo.singleton, true);
+  assert.equal(duckduckgo.preinstall, undefined);
+  assert.deepEqual(duckduckgo.inputs, []);
+  assert.deepEqual(duckduckgo.bindings, []);
   for (const [name, entry] of Object.entries(workers)) {
     if (entry.preinstall) {
       assert.ok(entry.installable, `${name}: preinstall requires installable`);

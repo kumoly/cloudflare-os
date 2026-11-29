@@ -267,6 +267,47 @@
         "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/documents"
       }
     },
+    "gatekeeper-duckduckgo": {
+      "bindings": [],
+      "compatibilityDate": "2026-09-04",
+      "compatibilityFlags": [
+        "allow_irrevocable_stub_storage"
+      ],
+      "inputs": [],
+      "installable": true,
+      "kind": "gatekeeper",
+      "mainModule": "duckduckgo.js",
+      "migrations": [
+        {
+          "new_sqlite_classes": [
+            "DuckDuckGoGatekeeper",
+            "DuckDuckGoStore"
+          ],
+          "tag": "v1"
+        }
+      ],
+      "modules": [
+        {
+          "name": "duckduckgo.js",
+          "r2Key": "blobs/modules/4a495eb8e09c4bd93b4a8dda7ee75322e8ab8dc827e94f6dd2b9b4adc76676bf",
+          "sha256": "4a495eb8e09c4bd93b4a8dda7ee75322e8ab8dc827e94f6dd2b9b4adc76676bf",
+          "size": 63,
+          "type": "esm"
+        }
+      ],
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "logs": {
+          "invocation_logs": false
+        }
+      },
+      "shortName": "duckduckgo",
+      "singleton": true,
+      "vars": {
+        "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/duckduckgo"
+      }
+    },
     "gatekeeper-email": {
       "bindings": [],
       "compatibilityDate": "2026-09-04",
