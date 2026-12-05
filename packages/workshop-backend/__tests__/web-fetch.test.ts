@@ -3,6 +3,7 @@ import {
   validateWebFetchUrl,
   webFetch,
   formatWebFetchResult,
+  pageWebFetchResult,
   type WebFetchEnv,
 } from "../src/web-fetch.js";
 import { AiGatewayConfig } from "../src/ai-gateway.js";
@@ -509,5 +510,62 @@ describe("formatWebFetchResult", () => {
       truncated: false,
     });
     expect(out).toContain("content-type: (unspecified)");
+  });
+});
+
+
+describe("agent webFetch continuation", () => {
+  const original = {
+    status: 200, finalUrl: "https://example.com/long", contentType: "text/plain",
+    body: "Opening. " + "🌍 evidence ".repeat(7000) + "Decisive conclusion at the end.", truncated: false,
+  };
+  it("reads beyond the tool cap without omissions, broken Unicode or oversized headers", async () => {
+    let startChar = 0, expectedContentHash: string | undefined;
+    let assembled = "", pages = 0;
+    for (;;) {
+      const part = await pageWebFetchResult(original, {startChar, expectedContentHash}, 32_000);
+      expect(formatWebFetchResult(part).length).toBeLessThanOrEqual(32_000);
+      expect(part.body.isWellFormed()).toBe(true);
+      expect(part.page!.inputTruncated).toBe(false);
+      assembled += part.body;
+      pages++;
+      if (part.page!.nextStartChar === null) {
+        expect(part.truncated).toBe(false);
+        break;
+      }
+      expect(part.truncated).toBe(true);
+      startChar = part.page!.nextStartChar;
+      expectedContentHash = part.page!.contentHash;
+    }
+    expect(pages).toBeGreaterThan(2);
+    expect(assembled).toBe(original.body);
+  });
+  it("rejects missing fingerprints, changed content and changed redirect destinations", async () => {
+    const first = await pageWebFetchResult(original, {}, 32_000);
+    const startChar = first.page!.nextStartChar!;
+    await expect(pageWebFetchResult(original, {startChar}, 32_000)).rejects.toThrow("requires");
+    for (const changed of [
+      {...original, body: original.body + " changed"},
+      {...original, finalUrl: "https://example.com/other"},
+    ]) {
+      await expect(pageWebFetchResult(changed, {
+        startChar, expectedContentHash: first.page!.contentHash,
+      }, 32_000)).rejects.toThrow("changed");
+    }
+  });
+  it("keeps a capped source incomplete even on its last available segment", async () => {
+    const page = await pageWebFetchResult({...original, body: "partial", truncated: true}, {}, 32_000);
+    expect(page.truncated).toBe(true);
+    expect(page.page!.inputTruncated).toBe(true);
+    expect(page.page!.nextStartChar).toBeNull();
+  });
+  it("rejects invalid ranges and offsets in a surrogate pair", async () => {
+    const short = {...original, body: "🌍"};
+    const first = await pageWebFetchResult(short, {}, 32_000);
+    for (const startChar of [-1, 0.5, 3, 1]) {
+      await expect(pageWebFetchResult(short, {
+        startChar, expectedContentHash: first.page!.contentHash,
+      }, 32_000)).rejects.toThrow(/startChar/);
+    }
   });
 });

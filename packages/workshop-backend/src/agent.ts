@@ -22,7 +22,7 @@ import {
 } from "@earendil-works/pi-agent-core";
 import { RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { createTwoFilesPatch, OMIT_HEADERS } from "diff";
-import { webFetch as webFetchImpl, WebFetchEnv, formatWebFetchResult } from "./web-fetch";
+import { webFetch as webFetchImpl, WebFetchEnv, formatWebFetchResult, pageWebFetchResult } from "./web-fetch";
 import {
   findCatalogChanges, formatAlwaysAvailableResourcesPrompt, formatCatalogChange,
   seenAlwaysAvailableResources,
@@ -1379,9 +1379,9 @@ Fetch the contents of a public web URL via HTTPS GET. Use this to look up docume
 
 The Gadget's own code (server.js / client.js) still cannot make network requests at runtime; \`webFetch\` is a tool for *you*, not something you can call from gadget code.
 
-Only https:// URLs to public hosts are allowed; credentials in the URL are not permitted, and the request is sent with no cookies and no authorization headers. Bodies longer than about 32K characters are cut off; the frontmatter's \`truncated\` field says so.
+Only https:// URLs to public hosts are allowed; credentials in the URL are not permitted, and the request is sent with no cookies and no authorization headers. Each response contains about 32K characters. When frontmatter has a non-null \`nextStartChar\`, continue with the same URL/raw mode, that value as \`startChar\`, and \`contentHash\` as \`expectedContentHash\`. Each call re-fetches and reauthorizes the page; changed content is rejected. \`inputTruncated\` means the underlying fetch/conversion was capped, so even the last available segment is not the complete document.
 
-By default, document responses are converted to Markdown for readability: HTML, PDF, DOCX, XLSX, ODT/ODS, CSV, XML, and Apple Numbers files are run through Cloudflare Workers AI's document-conversion service. Plain text, JSON, and other unknown content types are returned as-is. Pass \`raw: true\` to skip conversion and always receive the exact bytes the server sent.
+By default, document responses are converted to Markdown for readability: HTML, PDF, DOCX, XLSX, ODT/ODS, CSV, XML, and Apple Numbers files are run through Cloudflare Workers AI's document-conversion service. Without Workers AI, HTML is extracted locally; binary document conversion still requires a configured converter. Plain text, JSON, and other unknown content types are returned as-is. Pass \`raw: true\` to skip conversion and always receive the exact bytes the server sent.
 
 The tool returns a single string: a small YAML frontmatter header describing the response, followed by \`---\` and then the body.
 
@@ -3735,8 +3735,12 @@ async function runAgentPass(
               "without any conversion. Default: false, which converts supported document " +
               "formats (HTML, PDF, DOCX, ...) to Markdown.",
         })),
+        startChar: Type.Optional(Type.Integer({minimum: 0,
+          description: "Continue from the previous response's nextStartChar; defaults to 0."})),
+        expectedContentHash: Type.Optional(Type.String({
+          description: "Previous contentHash; required when startChar is greater than 0. Changed pages are rejected."})),
       }),
-      execute: async (toolCallId, {url, raw}) => {
+      execute: async (toolCallId, {url, raw, startChar, expectedContentHash}) => {
         try {
           let authorized = await hooks.authorizeWebFetch(chatId, url);
           if ("approvalMessage" in authorized) {
@@ -3744,18 +3748,9 @@ async function runAgentPass(
             return toolResult(authorized.approvalMessage,
                 {output: authorized.approvalMessage} as Partial<AiToolCall>);
           }
-          let result = await webFetchImpl(authorized.env, {url, raw});
-          // Cut the body, not the formatted result, so the frontmatter's `truncated` stays true
-          // to the text and the recorded output is what the model saw. The header counts against
-          // the cap too, so the formatted whole fits. Don't end on half of a surrogate pair: a
-          // lone surrogate is not valid Unicode for the provider.
-          let overflow = formatWebFetchResult(result).length - MAX_TOOL_RESULT_CHARS;
-          if (overflow > 0) {
-            let end = result.body.length - overflow;
-            let last = result.body.charCodeAt(end - 1);
-            if (last >= 0xd800 && last <= 0xdbff) --end;
-            result = {...result, body: result.body.slice(0, end), truncated: true};
-          }
+          let result = await pageWebFetchResult(
+              await webFetchImpl(authorized.env, {url, raw}),
+              {startChar, expectedContentHash}, MAX_TOOL_RESULT_CHARS);
 
           let host = new URL(result.finalUrl).host;
           await hooks.recordAgentObservation(
