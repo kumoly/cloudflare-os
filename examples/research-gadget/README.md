@@ -52,3 +52,27 @@ These are architectural references. No upstream source code or SDK is copied or 
 Run `node --test examples/research-gadget/server.test.mjs` on Node 24. SQLite fixtures test old-run compatibility, prompt-only start, concurrent duplicate requests, conflicting keys, excerpt mismatch, mandatory question coverage, followup versions, stop, stale callbacks and reopening after lost callbacks. Additional synthetic regressions cover evidence-gated completion, callback expiry without polling, source-capacity recovery, recorded search failures and the stop button after a cached refresh. Final-review regressions also cover exhausted followup waves, dispatch-budget capacity changes, corrective resubmission without publishing an interim report, and old saved jobs. These tests do not perform real web search or fetch.
 
 Before release, run three actual non-code cases: a topic explanation, a comparison using consistent dimensions, and a paper/claim check. Record expected subquestions before starting; sample the report's source support, omissions and inference boundaries afterward. Also verify a natural-language followup, clarification, interruption/reopen, duplicate submission and stop in Workshop. Record elapsed time, available tool counts and model costs separately. Search snippets or fixture results do not satisfy these gates.
+
+
+## Readable evidence iteration
+
+Researchers can continue a long `webFetch` response with its `nextStartChar` and
+`contentHash` (passed as `expectedContentHash`), using the same URL and raw mode.
+Each segment is fetched and authorized again. A changed converted body or final
+URL is rejected so versions cannot be silently combined. This is bounded
+re-fetching, not a saved snapshot: dynamic pages may require restarting. The
+underlying fetch/conversion cap still applies; `inputTruncated` means the last
+available segment is incomplete. This adds no PDF converter.
+
+Search failures retain safe categories for recognized DuckDuckGo challenges,
+rate limits, revoked accounts, network failures and changed markup. Unknown
+provider failures remain unknown. The UI shows the corresponding explanation;
+workers may read known links instead of repeatedly searching. There is no
+implicit provider switch or claim of improved provider availability.
+
+Report pages derive stable source labels (`S1`, `S2`, ...) from the durable source
+ledger and finding labels (`F1`, `F2`, ...) from report order. These labels survive
+pagination, reopening and followups without modifying old stored reports.
+Source IDs remain the authority for exact-quote validation. Inline `[S<number>]`
+labels must refer to sources cited by that submission's findings. Labels do not
+certify semantic entailment or independently attest that the page was fetched.

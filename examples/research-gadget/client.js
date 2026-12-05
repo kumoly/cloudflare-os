@@ -46,7 +46,7 @@ const error = (e) => {
 function quoteView(parent, ref, sources) {
   const s = sources.find((s) => s.id === ref.sourceId),
     d = el(parent, "details");
-  el(d, "summary", s?.title || "来源");
+  el(d, "summary", `${ref.citationLabel || s?.citationLabel || "来源"} · ${s?.title || "来源"}`);
   if (s) {
     const a = el(d, "a", "打开原文");
     a.href = s.url;
@@ -64,7 +64,7 @@ function quoteView(parent, ref, sources) {
 function findingsView(parent, findings, sources) {
   for (const f of findings) {
     const a = el(parent, "article");
-    el(a, "small", names[f.verdict]);
+    el(a, "small", `${f.findingLabel ? f.findingLabel + " · " : ""}${names[f.verdict]}`);
     el(a, "h3", f.claim);
     for (const ref of f.refs) quoteView(a, ref, sources);
   }
@@ -151,6 +151,10 @@ async function refresh() {
       `派发 ${state.diagnostics.attempts}/${state.diagnostics.maxAttempts} · 搜索 ${state.diagnostics.searchCalls} 次 · 保存 ${state.sourceCount} 条来源`,
     );
     el(diag, "small", state.diagnostics.costNote);
+    const failures = state.diagnostics.toolFailures || [];
+    for (const message of new Set(failures.map(f => f.message || "搜索曾失败，具体原因未记录。")))
+      el(progress, "p", message);
+    page.sources = [...new Map(page.sources.map(s => [s.id, s])).values()];
     const box = $("report");
     box.replaceChildren();
     const report = page.report;
@@ -182,7 +186,7 @@ async function refresh() {
         el(
           coverage,
           "p",
-          `${report.questions[c.question]}：${c.status === "answered" ? "已回答" : "证据不足"} — ${c.explanation}`,
+          `${report.questions[c.question]}：${c.status === "answered" ? "已回答" : "证据不足"} — ${c.explanation}${c.findingIndexes?.length ? "（" + c.findingIndexes.map(i => `F${i + 1}`).join("、") + "）" : ""}`,
         );
     } else {
       el(box, "h2", "已取得的发现");

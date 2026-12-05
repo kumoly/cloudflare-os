@@ -646,7 +646,7 @@ test("search failure records safe diagnostics and a new round can use a repaired
   };
   await assert.rejects(
     h.calls[1].cb.search("ventilation evidence"),
-    /verify the SEARCH connection/,
+    /search_failed/,
   );
   const failed = await h.service.getResearch({ researchId: r.researchId });
   assert.equal(failed.diagnostics.searchCalls, 1);
@@ -732,4 +732,50 @@ test("stop stays available after a mutation and unchanged cached refresh", async
   assert.equal(nodes.get("stop").disabled, false);
   await ui.act("stopResearch", { researchId: state.researchId });
   assert.equal(nodes.get("stop").disabled, true);
+});
+
+
+test("search failure categories preserve actionable safe messages without vendor details", async () => {
+  for (const [error, code] of [
+    ["DuckDuckGo returned a verification challenge; search is unavailable.", "search_challenged"],
+    ["DuckDuckGo rate limited search; try again later.", "search_rate_limited"],
+    ["DuckDuckGo account revoked.", "search_revoked"],
+    ["DuckDuckGo request failed or timed out.", "search_network"],
+    ["DuckDuckGo returned an unrecognized search page.", "search_response"],
+    ["unknown private vendor body", "search_failed"],
+  ]) {
+    const h = generalHarness(), r = await planned(h);
+    h.service.env.SEARCH.search = async () => { throw Error(error + " PRIVATE-BODY"); };
+    await assert.rejects(h.calls[1].cb.search("query"), e => e.message.startsWith(code) && !e.message.includes("PRIVATE-BODY"));
+    const state = await h.service.getResearch({researchId:r.researchId});
+    assert.equal(state.diagnostics.toolFailures[0].code, code);
+    assert.ok(!JSON.stringify(state).includes("PRIVATE-BODY"));
+  }
+});
+
+test("citation and finding labels remain stable across pages, reopen and followup", async () => {
+  const h = generalHarness(), r = await planned(h);
+  const cb = h.calls[1].cb;
+  const ids = [];
+  for (let i=0; i<7; i++) ids.push(await cb.source({...sourceInput, url:`https://example.org/page-${i}`}));
+  await cb.submit(generalReport(ids[0]));
+  await h.drain();
+  const review = h.calls.at(-1).cb;
+  const final = generalReport(ids[0]);
+  final.findings = ids.map((sourceId, i) => ({...final.findings[0], claim:`Finding ${i}`, refs:[{sourceId,quote:"Ventilation brings fresh air."}]}));
+  final.answer = "Ventilation helps [S1], with independently listed sources [S7].";
+  await assert.rejects(review.submit({...final, answer:"Unsupported label [S99]."}), /Inline source label/);
+  assert.equal((await h.service.getReport(r)).report, null);
+  await review.submit(final);
+  const first = await h.service.getReport(r);
+  const second = await h.service.getReport({...r,cursor:first.nextCursor});
+  assert.equal(first.report.findings[0].findingLabel,"F1");
+  assert.equal(second.report.findings[0].findingLabel,"F7");
+  assert.equal(second.report.findings[0].refs[0].citationLabel,"S7");
+  assert.equal(second.sources[0].citationLabel,"S7");
+  h.reopen();
+  assert.deepEqual(await h.service.getReport(r), first);
+  await h.service.continueResearch({...r,message:"More detail"},meta(2));
+  await h.drain();
+  assert.deepEqual(await h.service.getReport({...r,version:1}), first);
 });
