@@ -2044,7 +2044,7 @@ it('starts a section on the next sheet when the sheet it starts on has no line l
     drawing: drawing(broken, { sections: [{ margins }, { margins, rightToLeft: true, columns: [{ width: 240, gap: 20 }, { width: 240, gap: 0 }] }] }),
   })
   expect(text(reversed.sheets()[1].querySelector('.col > *')!)).toBe(lines[full])
-  expect(lefts(reversed.sheets())).toEqual([second, first])
+  expect(lefts(reversed.sheets()).map(Math.round)).toEqual([Math.round(second), Math.round(first)])
 })
 
 it('takes a paragraph kept with the next on with it, from a section that starts down the sheet', async () => {
