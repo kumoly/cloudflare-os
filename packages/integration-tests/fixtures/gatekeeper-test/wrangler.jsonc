@@ -8,12 +8,26 @@
     "experimental",
     "allow_irrevocable_stub_storage"
   ],
+  "minify": true,
+  "upload_source_maps": true,
   "migrations": [
     {
       "tag": "v0",
       "new_sqlite_classes": [
         "TestGatekeeper",
         "TestControl"
+      ]
+    },
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BranchTestGatekeeper"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "KitTestGatekeeper"
       ]
     }
   ]

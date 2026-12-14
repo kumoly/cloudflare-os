@@ -4,7 +4,7 @@ import {
   SUGGESTED_MODELS, type AiChatAuthorInfo, type AiModelConfig, type BuiltInReasoning,
 } from "@gadgets/workshop-shared/api";
 import {
-  type AssistantMessage, type ClassifierContext, type ToolResultMessage,
+  type AssistantMessage, type ClassifierContext, type Message, type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
@@ -125,11 +125,7 @@ describe("getModel AI Gateway routing", () => {
     });
   }, 15000);
 
-  it("routes Google through the gateway's google-ai-studio passthrough", () => {
-    // The @google/genai SDK sends its API key as `x-goog-api-key`, which AI Gateway forwards to
-    // the provider verbatim (taking precedence over the gateway's stored keys), so the documented
-    // stored-key flow passes the gateway token as the SDK API key. The adapter rejects injected
-    // fetch, so only the descriptor is asserted here; the header behavior is the SDK's.
+  it("routes Google through the gateway's google-ai-studio passthrough", async () => {
     const handle = getModel(env(), {
       provider: "google",
       model: "gemini-2.5-flash",
@@ -145,7 +141,31 @@ describe("getModel AI Gateway routing", () => {
       accountId: "gateway-account-id",
       apiToken: "gateway-token",
     });
-  });
+
+    // Exercise the default globalThis.fetch fallback (no options.fetch) and
+    // verify `this` stays bound to globalThis for workerd compatibility.
+    const receivers: unknown[] = [];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
+        function (this: unknown, input, init) {
+          receivers.push(this);
+          return fetchStub(input, init);
+        });
+    try {
+      const stream = await handle.stream(handle.model, {
+        messages: [{ role: "user", content: "hello", timestamp: 0 }],
+      }, { maxRetries: 0 });
+      expect((await stream.result()).stopReason).toBe("error");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(receivers).toEqual([globalThis]);
+    const request = capturedRequests[0]!;
+    expect(urlWithoutQuery(request.url)).toBe(
+        "https://gateway.ai.cloudflare.com/v1/gateway-account-id/platform-gateway/" +
+        "google-ai-studio/v1beta/models/gemini-2.5-flash:streamGenerateContent");
+    expect(request.headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+    expect(request.headers.get("x-goog-api-key")).toBeNull();
+  }, 15000);
 
   it("preserves gadget automation metadata", async () => {
     const handle = getModel(env(), ANTHROPIC_CONFIG, GADGET_INITIATOR, {
@@ -225,6 +245,21 @@ describe("getModel AI Gateway routing", () => {
     expect(request.headers.get("cf-aig-authorization")).toBe("Bearer user-token");
     expect(request.headers.get("x-api-key")).toBeNull();
     expect(request.headers.get("authorization")).toBeNull();
+
+    capturedRequests.length = 0;
+    const googleHandle = getModel(env(), {
+      provider: "google",
+      model: "gemini-2.5-flash",
+      apiToken: "ignored-in-user-gateway-mode",
+    }, INITIATOR, {
+      userGateway: { accountId: "user-account-id", apiKey: "user-token" },
+    });
+    const googleRequest = await captureRequest(googleHandle);
+    expect(urlWithoutQuery(googleRequest.url)).toBe(
+        "https://gateway.ai.cloudflare.com/v1/user-account-id/default/" +
+        "google-ai-studio/v1beta/models/gemini-2.5-flash:streamGenerateContent");
+    expect(googleRequest.headers.get("cf-aig-authorization")).toBe("Bearer user-token");
+    expect(googleRequest.headers.get("x-goog-api-key")).toBeNull();
   }, 15000);
 
   it("routes Workers AI through the platform gateway like every other provider", async () => {
@@ -397,8 +432,7 @@ describe("getModel AI Gateway binding transport", () => {
   } as unknown as Ai;
 
   // Binding transport selects by default: binding present, no API token (in-account gateways;
-  // CF_AI_GATEWAY_USE_BINDING=false is the cross-account opt-out). google must not be an
-  // enabled provider in this mode (its transport still needs the token).
+  // CF_AI_GATEWAY_USE_BINDING=false is the cross-account opt-out).
   function bindingEnv(overrides: Partial<Cloudflare.Env> = {}): Cloudflare.Env {
     return env({
       CF_AI_GATEWAY_API_TOKEN: undefined,
@@ -490,10 +524,7 @@ describe("getModel AI Gateway binding transport", () => {
         .toBe("Bearer cloudflare-gateway-binding");
   }, 15000);
 
-  it("keeps Google on HTTPS with the token while other providers use the binding", async () => {
-    // Hybrid mode: binding and token both present. pi's Google adapter rejects a custom fetch,
-    // so Google inference rides HTTPS with the gateway token -- but same-account log reads
-    // still use the binding.
+  it("routes Google through the binding when both binding and token are present", async () => {
     const hybridEnv = env({
       CF_AI_GATEWAY_PROVIDERS: "anthropic,openai,google,cloudflare",
       WORKERS_AI: fakeBinding,
@@ -505,33 +536,44 @@ describe("getModel AI Gateway binding transport", () => {
       apiToken: "ignored-in-gateway-mode",
     }, INITIATOR);
     expect(googleHandle.model.baseUrl).toBe(
-        "https://gateway.ai.cloudflare.com/v1/gateway-account-id/platform-gateway/" +
+        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/" +
         "google-ai-studio/v1beta");
     expect(googleHandle.aiGatewayLogRoute).toEqual({ gateway: "platform-gateway" });
 
-    const anthropicHandle = getModel(hybridEnv, ANTHROPIC_CONFIG, INITIATOR);
-    const entry = await captureEntry(anthropicHandle);
-    expect(urlWithoutQuery(entry.url)).toBe(
-        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/anthropic/v1/messages");
-    // The binding arm carries the sentinel, never the real gateway token.
-    expect(entry.headers["cf-aig-authorization"]).toBe("Bearer cloudflare-gateway-binding");
+    const googleEntry = await captureEntry(googleHandle);
+    expect(urlWithoutQuery(googleEntry.url)).toBe(
+        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/" +
+        "google-ai-studio/v1beta/models/gemini-2.5-flash:streamGenerateContent");
+    expect(googleEntry.headers["cf-aig-authorization"])
+        .toBe("Bearer cloudflare-gateway-binding");
+    expect(googleEntry.headers["x-goog-api-key"]).toBeUndefined();
   }, 15000);
 
-  it("requires the token when google is an enabled provider", () => {
-    expect(() => getModel(
+  it("allows google as an enabled provider without a token when binding is present", () => {
+    const handle = getModel(
         bindingEnv({ CF_AI_GATEWAY_PROVIDERS: "anthropic,google" }),
-        ANTHROPIC_CONFIG, INITIATOR)).toThrow(
-        "enabling the google provider requires CF_AI_GATEWAY_API_TOKEN");
+        ANTHROPIC_CONFIG, INITIATOR);
+    expect(handle.model.baseUrl).toBe(
+        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/anthropic");
   });
 
-  it("rejects a stored google config when the deployment has no token", () => {
-    expect(() => getModel(bindingEnv(), {
+  it("routes a stored google config through the binding when the deployment has no token", async () => {
+    const googleHandle = getModel(bindingEnv(), {
       provider: "google",
       model: "gemini-2.5-flash",
       apiToken: "ignored-in-gateway-mode",
-    }, INITIATOR)).toThrow(
-        'Provider "google" cannot use the Workers AI binding transport');
-  });
+    }, INITIATOR);
+    expect(googleHandle.model.baseUrl).toBe(
+        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/" +
+        "google-ai-studio/v1beta");
+    const entry = await captureEntry(googleHandle);
+    expect(urlWithoutQuery(entry.url)).toBe(
+        "https://workers-binding.ai/ai-gateway/gateways/platform-gateway/" +
+        "google-ai-studio/v1beta/models/gemini-2.5-flash:streamGenerateContent");
+    expect(entry.headers["cf-aig-authorization"])
+        .toBe("Bearer cloudflare-gateway-binding");
+    expect(entry.headers["x-goog-api-key"]).toBeUndefined();
+  }, 15000);
 
 });
 
@@ -558,6 +600,7 @@ describe("getModel direct routing (no gateway)", () => {
     ["anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000],
     ["anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000],
     ["anthropic", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000],
+    ["openai", "gpt-6.2-sol", "GPT-6.2 Sol", 1_050_000],
     ["openai", "gpt-6.1-sol", "GPT-6.1 Sol", 1_050_000],
     ["openai", "gpt-6-astra", "GPT-6 Astra", 1_050_000],
     ["openai", "gpt-6-sol", "GPT-6 Sol", 1_050_000],
@@ -613,7 +656,7 @@ describe("getModel direct routing (no gateway)", () => {
   });
 
   // pi maps these models' "off" thinking level to nothing, since they can't turn reasoning off.
-  it.each(["gpt-6-astra", "gpt-6.1-sol"])(
+  it.each(["gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol"])(
       "does not try to disable reasoning for %s", async (model) => {
     const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
       provider: "openai",
@@ -1110,6 +1153,7 @@ describe("gateway model reasoning levels", () => {
     ["anthropic", "claude-opus-5", ["off", "minimal", ...LOW_TO_MAX]],
     ["anthropic", "claude-sonnet-5", ["off", "minimal", ...LOW_TO_MAX]],
     ["anthropic", "claude-haiku-4-5", OFF_TO_HIGH],
+    ["openai", "gpt-6.2-sol", LOW_TO_MAX],
     ["openai", "gpt-6.1-sol", LOW_TO_MAX],
     ["openai", "gpt-6-astra", LOW_TO_MAX],
     ["openai", "gpt-6-sol", ["off", ...LOW_TO_MAX]],
@@ -1117,6 +1161,7 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-5.6-sol", ["off", ...LOW_TO_MAX]],
     ["openai", "gpt-5.6-luna", ["off", ...LOW_TO_MAX]],
     ["openai", "gpt-5.6-terra", ["off", ...LOW_TO_MAX]],
+    ["google", "gemini-4-neon", ["low", "medium", "high", "xhigh"]],
     ["google", "gemini-3.6-flash", ["minimal", "low", "medium", "high"]],
     ["cloudflare", "@cf/moonshotai/kimi-k2.7-code", OFF_TO_HIGH],
     ["cloudflare", "@cf/zai-org/glm-5.2", ["off", "high", "max"]],
@@ -1146,6 +1191,7 @@ describe("gateway model reasoning levels", () => {
     ["anthropic", "claude-opus-5", "adaptive"],
     ["anthropic", "claude-sonnet-5", "adaptive"],
     ["anthropic", "claude-haiku-4-5", null],
+    ["openai", "gpt-6.2-sol", "medium"],
     ["openai", "gpt-6.1-sol", "medium"],
     ["openai", "gpt-6-sol", "medium"],
     ["openai", "gpt-6-luna", "medium"],
@@ -1153,6 +1199,7 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-5.6-sol", "medium"],
     ["openai", "gpt-5.6-luna", "medium"],
     ["openai", "gpt-5.6-terra", "medium"],
+    ["google", "gemini-4-neon", null],
     ["google", "gemini-3.6-flash", null],
     ["cloudflare", "@cf/moonshotai/kimi-k2.7-code", null],
     ["cloudflare", "@cf/zai-org/glm-5.2", null],
@@ -1838,6 +1885,59 @@ describe("Gemini function call signatures", () => {
         .filter(entry => entry.functionCall !== undefined)
         .map(entry => entry.thoughtSignature))
         .toEqual(["c2lnbmF0dXJl", "skip_thought_signature_validator"]);
+  }, 15000);
+});
+
+describe("Tool-result images in provider requests", () => {
+  beforeEach(() => {
+    capturedRequests.length = 0;
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // One step that read two images: two calls, each answered with a picture.
+  const imageStep = (handle: ModelHandle): Message[] => [
+    { role: "user", content: "look", timestamp: 0 },
+    {
+      role: "assistant",
+      content: ["a", "b"].map(id => ({ type: "toolCall" as const, id, name: "readFile",
+        arguments: { workpiece: "OUTPUTS", filename: `${id}.png` } })),
+      api: handle.model.api,
+      provider: handle.model.provider,
+      model: handle.model.id,
+      usage: zeroUsage(),
+      stopReason: "toolUse",
+      timestamp: 0,
+    },
+    ...["a", "b"].map((id): ToolResultMessage => ({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: "readFile",
+      content: [{ type: "text", text: `${id}.png` }, { type: "image", data: "iVBOR", mimeType: "image/png" }],
+      isError: false,
+      timestamp: 0,
+    })),
+  ];
+
+  // pi puts Gemini 2.5's tool-result images in user turns of their own, between the responses to
+  // parallel calls, and Google rejects a batch of responses split that way. pi's Google adapter
+  // refuses an injected fetch, so the request is read from the global one.
+  it("keeps the responses to parallel calls together for Gemini", async () => {
+    vi.stubGlobal("fetch", fetchStub);
+    const handle = getModel(env(), { provider: "google", model: "gemini-2.5-pro", apiToken: "ignored" },
+        INITIATOR);
+    const stream = handle.stream(handle.model, { messages: imageStep(handle) }, { maxRetries: 0 });
+    expect((await stream.result()).stopReason).toBe("error");
+    const body = z.object({ contents: z.array(z.object({
+      role: z.string(), parts: z.array(z.object({ functionResponse: z.object({}).optional(),
+        inlineData: z.object({}).optional() }).passthrough()),
+    })) }).parse(JSON.parse(capturedRequests[0].body));
+    const responseTurns = body.contents.filter(turn => turn.parts.some(part => part.functionResponse));
+    expect(responseTurns).toHaveLength(1);
+    expect(responseTurns[0].parts.filter(part => part.functionResponse)).toHaveLength(2);
+    // The images follow, in the order of their calls.
+    expect(body.contents.flatMap(turn => turn.parts).filter(part => part.inlineData)).toHaveLength(2);
   }, 15000);
 });
 

@@ -9,11 +9,12 @@ import {
   WorkpieceId,
   GadgetSummary,
 } from '@gadgets/workshop-shared/api'
-import GadgetUI from './GadgetUI'
+import GadgetUI, { type GadgetUIFocus } from './GadgetUI'
 import { WorkshopButton } from './components/WorkshopControls'
 import UserMenu from './components/UserMenu'
 import { GadgetPresence } from './components/GadgetPresence'
 import TopBarNotice from './TopBarNotice'
+import { ExpiredGatekeepersButton } from './components/ExpiredAccountsProvider'
 import GadgetExportMenu from './GadgetExportMenu'
 import { GadgetSnapshotStatus } from './GadgetSnapshotStatus'
 import { GadgetSnapshotCard } from './GadgetSnapshotCard'
@@ -43,6 +44,8 @@ type Props = {
     onRefresh: () => Promise<void>
   } | null
   selectedGadgetId: WorkpieceId | null
+  // The selected gadget's focus, kept in the URL by the parent.
+  gadgetFocus: GadgetUIFocus | undefined
   // Why the selected gadget couldn't be opened, such as declining to choose connected accounts;
   // the collaborator can retry it or pick another gadget.
   gadgetOpenFailure: string | null
@@ -63,6 +66,7 @@ export default function GadgetUseView({
   gadget,
   snapshot,
   selectedGadgetId,
+  gadgetFocus,
   gadgets,
   gadgetOpenFailure,
   onRetryGadget,
@@ -123,7 +127,15 @@ export default function GadgetUseView({
               currentUserId={currentUserId}
             />
           </span>
-          <UserMenu />
+          <ExpiredGatekeepersButton />
+          {/* A "use" collaborator can let admins read nothing of the workspace, and has no chat
+              open: the gadget in front of them is what a report from here is about. */}
+          <UserMenu
+            report={{
+              workspace: { id: metadata.id, access: 'view', title: metadata.title },
+              ...(selectedGadgetId !== null && { gadgetId: selectedGadgetId }),
+            }}
+          />
         </div>
       </div>
 
@@ -166,6 +178,7 @@ export default function GadgetUseView({
               renderMode={snapshot ? 'snapshot' : undefined}
               height="100%"
               isVisible={true}
+              focus={gadgetFocus}
             />
             {snapshot && (
               <GadgetSnapshotCard

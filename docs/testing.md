@@ -16,7 +16,8 @@ A direct `test:run` script does not execute a task's `dependsOn`. When tests imp
 both entrypoints must request codegen; verify without a root prebuild or prepared snapshot.
 
 Backend unit tests use inline Miniflare bindings, not the full deployment configuration. Tests that
-read admin settings, including through `authorizeWebFetch()`, must provide a `BLUEPRINTS.get` fixture;
+read admin settings, including `fetchPolicy()` in a restricted workspace (through `authorizeFetch()`
+or `getFetcher()`), must provide a `BLUEPRINTS.get` fixture;
 returning `null` selects the default configuration. Assert async refusals with an awaited
 `.rejects.toThrow(...)`, not a synchronous `.toThrow(...)`.
 
@@ -35,7 +36,10 @@ Workshop's browser tests need Chromium installed once with
 `pnpm --filter @gadgets/workshop-frontend test:run:browser`. The `workshop-evals` unit tests run
 views in that Chromium too, through Playwright, so they need the same install. So does `gatekeeper-kit`'s
 connect-form test (`connect-form-browser.test.ts`), which submits the pasted-key form from a real
-page, because what a browser sends as `Origin` depends on the page's `Referrer-Policy`.
+page, because what a browser sends as `Origin` depends on the page's `Referrer-Policy`. The Google
+gatekeeper's preview suites (`packages/gatekeeper-google/__tests__/browser/`) need the same install
+too; they are part of its `test` task, and run alone with
+`node scripts/vp/run.ts --filter=@gadgets/google-gatekeeper test:browser`.
 
 ## Watchdog policy
 
@@ -88,9 +92,8 @@ pool from appearing to pass under Node. On a Mac, prevent idle sleep for the dur
 - AI Gateway mode needs `CF_AI_GATEWAY`, `CF_AI_GATEWAY_ACCOUNT_ID`, `CF_AI_GATEWAY_PROVIDERS`
   (`cloudflare` for `@cf/*` models) and a transport: `--use-workers-ai-binding`, which needs a
   Wrangler login (set `CLOUDFLARE_ACCOUNT_ID` if it has several accounts), or
-  `CF_AI_GATEWAY_API_TOKEN` with `CF_AI_GATEWAY_USE_BINDING=false`. `google` always needs the token.
-  Listing models and changing admin model settings send nothing to the gateway, so placeholder
-  values are enough for them.
+  `CF_AI_GATEWAY_API_TOKEN` with `CF_AI_GATEWAY_USE_BINDING=false`. Listing models and changing
+  admin model settings send nothing to the gateway, so placeholder values are enough for them.
 - workshop-backend's `test:run` runs Vitest twice, unit then integration, so a file argument only
   reaches the integration run. For one unit file, run the script's two build steps, then
   `pnpm exec vitest run <file>` in `packages/workshop-backend`.

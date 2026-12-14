@@ -28,6 +28,8 @@
       "entrypoint": "PdfRenderer"
     }
   ],
+  "minify": true,
+  "upload_source_maps": true,
   "build": {
     "command": "pnpm exec capnweb-validate build --out .wrangler/validate",
     "watch_dir": "src"
@@ -97,6 +99,12 @@
       "tag": "v8",
       "new_sqlite_classes": [
         "GoogleSlidesGatekeeperImpl"
+      ]
+    },
+    {
+      "tag": "v9",
+      "new_sqlite_classes": [
+        "GoogleTasksGatekeeperImpl"
       ]
     }
   ]

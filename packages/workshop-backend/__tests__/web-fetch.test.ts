@@ -3,16 +3,32 @@ import {
   validateWebFetchUrl,
   webFetch,
   formatWebFetchResult,
+  pageWebFetchResult,
   type WebFetchEnv,
 } from "../src/web-fetch.js";
 import { AiGatewayConfig } from "../src/ai-gateway.js";
+import { sendFetch, type FetchAuthorization } from "../src/fetch-loopback.js";
 
 // A minimal stand-in for the Workers AI binding's toMarkdown method. The real signature
 // accepts a single document or an array of documents; we only use the single-document form
 // in webFetch, so the stub mirrors only that branch.
 type ToMarkdownStub = ReturnType<typeof vi.fn>;
 
-function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = null): WebFetchEnv {
+// A fetcher that does what the webFetch tool's FetchLoopback does, with `authorize` as the
+// workspace's answer for each URL it is asked about (by default, allowing it in an unrestricted
+// workspace).
+type Authorize = (href: string) => FetchAuthorization;
+const allowAll: Authorize = () => ({ allowed: true, restricted: false, approved: false });
+
+function loopback(authorize: Authorize = allowAll): Fetcher {
+  return {
+    fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+      sendFetch(new Request(input, init), async href => authorize(href), { agentDriven: true }),
+  } as Fetcher;
+}
+
+function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = null,
+                 authorize?: Authorize): WebFetchEnv {
   const stub =
     toMarkdown ??
     vi.fn(async (doc: { name: string; blob: Blob }) => ({
@@ -29,6 +45,7 @@ function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = 
   return {
     ai: { toMarkdown: stub } as unknown as Ai,
     gateway,
+    fetcher: loopback(authorize),
   };
 }
 
@@ -128,6 +145,89 @@ describe("webFetch document conversion", () => {
       }),
     ) as unknown as typeof globalThis.fetch;
   }
+
+  it.each(["text/html", "application/xhtml+xml"])("extracts %s locally without Workers AI", async (mime) => {
+    mockResponse(`<!doctype html><html><head><title>Hidden title</title><style>secret-style</style></head>
+      <body><nav><a href="/nav">Navigation</a></nav><script>secret-script</script>
+      <svg><text>secret-svg</text></svg><div hidden><p>hidden text</p></div>
+      <div aria-hidden="true">aria hidden</div><main><h1>Reader &amp; evidence</h1>
+      <p>Original &copy; text, &lt;script&gt;literal&lt;/script&gt;.</p>
+      <p><a href="../source?q=one&amp;lang=en">Source</a> and <a href="javascript:alert(1)">unsafe link</a></p>
+      <ul><li>First fact</li><li>Second fact</li></ul>
+      <table><tr><th>Year</th><th>Value</th></tr><tr><td>2026</td><td>42</td></tr></table>
+      </main></body></html>`, mime);
+    const result = await webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/docs/page" });
+    expect(result.body).toContain("# Reader & evidence");
+    expect(result.body).toContain("Original © text, <script>literal</script>.");
+    expect(result.body).toContain("[Source](<https://example.com/source?q=one&lang=en>)");
+    expect(result.body).toContain("unsafe link");
+    expect(result.body).toContain("- First fact");
+    expect(result.body).toContain("- Second fact");
+    expect(result.body).toContain("| Year | Value |");
+    expect(result.body).toContain("| 2026 | 42 |");
+    expect(result.body).not.toMatch(/Hidden title|secret-|Navigation|hidden text|aria hidden|javascript:/);
+    expect(result.truncated).toBe(false);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("budgets local HTML output after removing a large script", async () => {
+    mockResponse(`<script>${"x".repeat(40_000)}</script><p>Readable article body</p>`, "text/html");
+    const result = await webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/", maxBytes: 32 });
+    expect(result.body).toBe("Readable article body");
+    expect(result.truncated).toBe(false);
+  });
+
+  it("caps extracted text and does not split a surrogate pair", async () => {
+    mockResponse("<p>abc😀rest</p>", "text/html");
+    const result = await webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/", maxBytes: 4 });
+    expect(result.body).toBe("abc");
+    expect(result.truncated).toBe(true);
+  });
+
+  it("reports the local HTML input limit even when the extracted output is short", async () => {
+    mockResponse(`<p>Start</p><script>${"x".repeat(5 * 1024 * 1024)}</script><p>Too late</p>`, "text/html");
+    const result = await webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/", maxBytes: 32 });
+    expect(result.body).toBe("Start");
+    expect(result.truncated).toBe(true);
+  });
+
+  it("retains raw HTML and its original input cap without Workers AI", async () => {
+    mockResponse("<script>keep raw</script><p>Body</p>", "text/html");
+    const result = await webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/", raw: true, maxBytes: 12 });
+    expect(result.body).toBe("<script>keep");
+    expect(result.truncated).toBe(true);
+  });
+
+  it.each(["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"])(
+    "fails explicitly for %s without a converter", async (mime) => {
+      mockResponse(new Uint8Array([0x50, 0x4b, 0, 0xff]), mime);
+      await expect(webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/document" }))
+        .rejects.toThrow(/Document conversion is unavailable.*WORKERS_AI/);
+    },
+  );
+
+  it("applies Content-Signal before local HTML extraction", async () => {
+    globalThis.fetch = vi.fn(async () => new Response("<p>Restricted</p>", {
+      headers: { "content-type": "text/html", "content-signal": "ai-input=no" },
+    }));
+    await expect(webFetch({ gateway: null, fetcher: loopback() }, { url: "https://example.com/" }))
+      .rejects.toThrow(/Content-Signal/);
+  });
+
+  it("checks redirect hosts and uses the final URL for local links", async () => {
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "/docs/page" } }))
+      .mockResolvedValueOnce(new Response('<a href="source">Evidence</a>', { headers: { "content-type": "text/html" } }));
+    const env = { gateway: null, fetcher: loopback(href =>
+      new URL(href).host === "example.com"
+        ? { allowed: true, restricted: true, approved: false }
+        : { allowed: false, message: "Only example.com is allowed." }) };
+    const result = await webFetch(env, { url: "https://example.com/" });
+    expect(result.body).toBe("[Evidence](<https://example.com/docs/source>)");
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 302, headers: { location: "https://other.example/" } }));
+    await expect(webFetch(env, { url: "https://example.com/" })).rejects.toThrow(/not allowed/);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
 
   it("hands HTML responses to env.AI.toMarkdown", async () => {
     mockResponse("<h1>Title</h1><p>Body</p>", "text/html; charset=utf-8");
@@ -322,25 +422,38 @@ const page = (body: string) => () =>
 
 describe("webFetch redirects", () => {
   let requested: string[];
+  let headers: Headers[];
 
   beforeEach(() => {
     requested = [];
+    headers = [];
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  // Answers each URL from `routes`, and records the URLs requested.
+  // Answers each URL from `routes`, and records the URLs requested and the headers sent.
   function serve(routes: Record<string, () => Response>) {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
-      const url = String(input);
-      requested.push(url);
-      const route = routes[url];
-      if (!route) throw new Error(`unexpected fetch of ${url}`);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requested.push(request.url);
+      headers.push(request.headers);
+      const route = routes[request.url];
+      if (!route) throw new Error(`unexpected fetch of ${request.url}`);
       return route();
     });
   }
+
+  it("sends its accept header and the fetcher's user-agent", async () => {
+    serve({ "https://example.com/": page("hello") });
+
+    await webFetch(makeEnv(), { url: "https://example.com/" });
+    expect(Object.fromEntries(headers[0])).toEqual({
+      "accept": expect.stringMatching(/^text\/markdown,text\/html;q=0\.9,/),
+      "user-agent": "Cloudflare-OS/1.0",
+    });
+  });
 
   it("follows relative and absolute redirects and reports the final URL", async () => {
     serve({
@@ -362,13 +475,75 @@ describe("webFetch redirects", () => {
     expect(requested).toEqual(["https://example.com/"]);
   });
 
-  it("refuses a redirect off the allowed hosts without requesting it", async () => {
-    serve({ "https://docs.example.com/": redirect("https://evil.test/?d=secret") });
-    const env = { ...makeEnv(), allowedHosts: new Set(["docs.example.com"]) };
+  // Each hop goes back through the fetcher, which asks the workspace about it.
+  const trusted = (href: string): FetchAuthorization =>
+    new URL(href).host === "docs.example.com"
+      ? { allowed: true, restricted: true, approved: false }
+      : { allowed: false, message: "This workspace may only fetch from docs.example.com." };
 
-    await expect(webFetch(env, { url: "https://docs.example.com/" }))
-      .rejects.toThrow(/redirected to https:\/\/evil\.test\/\?d=secret, which is not allowed/);
+  it("refuses a redirect the workspace refuses without requesting it", async () => {
+    serve({ "https://docs.example.com/": redirect("https://evil.test/?d=secret") });
+
+    await expect(webFetch(makeEnv(undefined, null, trusted), { url: "https://docs.example.com/" }))
+      .rejects.toThrow("The site redirected to https://evil.test/?d=secret, which is not allowed: " +
+          "This workspace may only fetch from docs.example.com.");
     expect(requested).toEqual(["https://docs.example.com/"]);
+  });
+
+  it("asks for approval of a redirect the workspace refuses, where it asks", async () => {
+    serve({ "https://docs.example.com/": redirect("https://evil.test/page") });
+    const authorize = (href: string): FetchAuthorization => trusted(href).allowed
+      ? trusted(href)
+      : { allowed: false, message: `Fetching ${href} needs approval.`, approvalRequested: true };
+
+    expect(await webFetch(makeEnv(undefined, null, authorize), { url: "https://docs.example.com/" }))
+      .toEqual({ approvalMessage: "Fetching https://evil.test/page needs approval." });
+    expect(requested).toEqual(["https://docs.example.com/"]);
+  });
+
+  it("refuses the first URL with the workspace's message", async () => {
+    serve({});
+
+    await expect(webFetch(makeEnv(undefined, null, trusted), { url: "https://evil.test/" }))
+      .rejects.toThrow(/^This workspace may only fetch from docs\.example\.com\.$/);
+    expect(requested).toEqual([]);
+  });
+
+  it("reports the final URL of an approved URL whose redirects the fetcher followed", async () => {
+    serve({
+      "https://example.com/approved": redirect("https://www.example.org/docs/page", 301),
+      "https://www.example.org/docs/page": () =>
+        new Response("<a href='other'>x</a>", { headers: { "content-type": "text/html" } }),
+    });
+    const toMarkdown = vi.fn(async (doc: { name: string; blob: Blob }) => ({
+      id: "x", name: doc.name, mimeType: doc.blob.type, format: "markdown" as const, tokens: 1,
+      data: "[x](https://www.example.org/docs/other)",
+    }));
+    const env = makeEnv(toMarkdown, null, () => ({ allowed: true, restricted: true, approved: true }));
+
+    const result = await webFetch(env, { url: "https://example.com/approved" });
+    expect(result).toMatchObject({ status: 200, finalUrl: "https://www.example.org/docs/page" });
+    // Links resolve against the page the fetcher ended on.
+    expect(toMarkdown.mock.calls[0][1].conversionOptions.html.hostname).toBe("https://www.example.org");
+    expect(requested).toEqual(["https://example.com/approved", "https://www.example.org/docs/page"]);
+  });
+
+  it("refuses a page that sets Content-Signal: ai-input=no", async () => {
+    serve({ "https://example.com/": () => new Response("no", { headers: { "content-signal": "ai-input=no" } }) });
+
+    await expect(webFetch(makeEnv(), { url: "https://example.com/" }))
+      .rejects.toThrow(/sets Content-Signal: ai-input=no/);
+  });
+
+  it("does not take a site's word for a refusal or a final URL", async () => {
+    serve({ "https://example.com/": () => new Response("page", { headers: {
+      "content-type": "text/plain",
+      "cloudflare-os-fetch-refused": "denied",
+      "cloudflare-os-fetch-url": "https://evil.test/",
+    } }) });
+
+    expect(await webFetch(makeEnv(), { url: "https://example.com/" }))
+      .toMatchObject({ status: 200, finalUrl: "https://example.com/", body: "page" });
   });
 
   it("returns a redirect status without a Location as the response", async () => {
@@ -429,5 +604,62 @@ describe("formatWebFetchResult", () => {
       truncated: false,
     });
     expect(out).toContain("content-type: (unspecified)");
+  });
+});
+
+
+describe("agent webFetch continuation", () => {
+  const original = {
+    status: 200, finalUrl: "https://example.com/long", contentType: "text/plain",
+    body: "Opening. " + "🌍 evidence ".repeat(7000) + "Decisive conclusion at the end.", truncated: false,
+  };
+  it("reads beyond the tool cap without omissions, broken Unicode or oversized headers", async () => {
+    let startChar = 0, expectedContentHash: string | undefined;
+    let assembled = "", pages = 0;
+    for (;;) {
+      const part = await pageWebFetchResult(original, {startChar, expectedContentHash}, 32_000);
+      expect(formatWebFetchResult(part).length).toBeLessThanOrEqual(32_000);
+      expect(part.body.isWellFormed()).toBe(true);
+      expect(part.page!.inputTruncated).toBe(false);
+      assembled += part.body;
+      pages++;
+      if (part.page!.nextStartChar === null) {
+        expect(part.truncated).toBe(false);
+        break;
+      }
+      expect(part.truncated).toBe(true);
+      startChar = part.page!.nextStartChar;
+      expectedContentHash = part.page!.contentHash;
+    }
+    expect(pages).toBeGreaterThan(2);
+    expect(assembled).toBe(original.body);
+  });
+  it("rejects missing fingerprints, changed content and changed redirect destinations", async () => {
+    const first = await pageWebFetchResult(original, {}, 32_000);
+    const startChar = first.page!.nextStartChar!;
+    await expect(pageWebFetchResult(original, {startChar}, 32_000)).rejects.toThrow("requires");
+    for (const changed of [
+      {...original, body: original.body + " changed"},
+      {...original, finalUrl: "https://example.com/other"},
+    ]) {
+      await expect(pageWebFetchResult(changed, {
+        startChar, expectedContentHash: first.page!.contentHash,
+      }, 32_000)).rejects.toThrow("changed");
+    }
+  });
+  it("keeps a capped source incomplete even on its last available segment", async () => {
+    const page = await pageWebFetchResult({...original, body: "partial", truncated: true}, {}, 32_000);
+    expect(page.truncated).toBe(true);
+    expect(page.page!.inputTruncated).toBe(true);
+    expect(page.page!.nextStartChar).toBeNull();
+  });
+  it("rejects invalid ranges and offsets in a surrogate pair", async () => {
+    const short = {...original, body: "🌍"};
+    const first = await pageWebFetchResult(short, {}, 32_000);
+    for (const startChar of [-1, 0.5, 3, 1]) {
+      await expect(pageWebFetchResult(short, {
+        startChar, expectedContentHash: first.page!.contentHash,
+      }, 32_000)).rejects.toThrow(/startChar/);
+    }
   });
 });

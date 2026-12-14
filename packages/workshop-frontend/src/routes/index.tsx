@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useKumoToastManager } from "@cloudflare/kumo";
 import { ChatComposer } from "../features/chat/composer/ChatComposer";
+import { newCapsuleGatekeeper } from "../features/chat/composer/useComposerResources";
 import MeshBackground from "../components/MeshBackground";
 import HomeTaskSuggestions from "../components/AppShell/HomeTaskSuggestions";
 import { UpdateAvailableNotice } from "../features/deployment-updates/UpdateAvailableNotice";
@@ -11,16 +12,17 @@ import { RpcStub } from "capnweb";
 import {
   Overseer,
   AiChatAuthorInfo,
-  CapsuleSpecifier,
-  ChatAttachmentHandle,
-  MessageFormatRef,
+  ChatMessageOptions,
   SlashCommandRequest,
+  ChatMode,
 } from "@gadgets/workshop-shared/api";
 import {
   cacheModels,
   getCachedModels,
+  newChatMode,
   getStoredSelectedModel,
   persistSelectedModel,
+  storeChatMode,
   syncSelectedModel,
 } from "../modelSelection";
 import { useDocumentTitle } from "../useDocumentTitle";
@@ -66,6 +68,11 @@ export function HomePageContent({ prompt }: HomeSearch) {
     () => getStoredSelectedModel(userId, models),
   );
   const [modelsLoading, setModelsLoading] = useState(models.length === 0);
+  // The mode the chat starts in: the one the user last started a chat in, until they choose
+  // another, which is remembered once the chat starts.
+  const [modeChoice, setModeChoice] = useState<ChatMode | null>(null);
+  // The chat starts in a workspace made for it, which has read no restricted data.
+  const mode = newChatMode(userId, false, modeChoice);
   // Bumped each time a task suggestion is picked; the composer re-seeds its text off the nonce.
   const [seed, setSeed] = useState<{ text: string; nonce: number } | null>(null);
 
@@ -126,18 +133,17 @@ export function HomePageContent({ prompt }: HomeSearch) {
     async (
       message: string | SlashCommandRequest,
       modelId: string | null,
-      capsules?: CapsuleSpecifier[],
-      attachments?: ChatAttachmentHandle[],
-      formats?: MessageFormatRef[],
+      options: ChatMessageOptions,
     ) => {
       try {
         ensureProvisionalGadget();
         const overseer = provisionalOverseerRef.current!.stub;
         // Pipeline both independent calls in one batch, but settle both before releasing the stub.
         const [chat, {id}] = await Promise.all([
-          overseer.newChat(message, modelId, capsules, attachments, formats),
+          overseer.newChat(message, modelId, mode, options),
           overseer.getMetadata(),
         ]);
+        if (modeChoice !== null) storeChatMode(userId, modeChoice);
         provisionalOverseerRef.current?.stub[Symbol.dispose]();
         provisionalOverseerRef.current = null;
         // Open the conversation we just started.
@@ -146,7 +152,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         const transient = logRpcFailure("Failed to create gadget:", err,
             { reportSite: "workspace.create" });
         // A retry reuses the provisional gadget while the draft contains gadget-scoped references.
-        if (!attachments?.length && !capsules?.length) {
+        if (!options.attachments?.length && !options.capsules?.length) {
           provisionalOverseerRef.current?.stub[Symbol.dispose]();
           provisionalOverseerRef.current = null;
         }
@@ -160,7 +166,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         throw err;
       }
     },
-    [ensureProvisionalGadget, navigate, toasts],
+    [ensureProvisionalGadget, navigate, toasts, mode, modeChoice, userId],
   );
 
   const getOverseer = useCallback((): RpcStub<Overseer> => {
@@ -171,7 +177,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
   const createCapsuleGatekeeper = useCallback(
     (accountId: number, url: string) => {
       ensureProvisionalGadget();
-      return provisionalOverseerRef.current!.stub.newGatekeeper(accountId, url);
+      return newCapsuleGatekeeper(provisionalOverseerRef.current!.stub, accountId, url);
     },
     [ensureProvisionalGadget],
   );
@@ -210,12 +216,15 @@ export function HomePageContent({ prompt }: HomeSearch) {
         <ChatComposer
           createCapsuleGatekeeper={createCapsuleGatekeeper}
           getOverseer={getOverseer}
+          // The Home composer creates a workspace of the user's own.
+          ownsWorkspace
           onSend={handleSend}
           isAgentActive={false}
           models={models}
           selectedModel={selectedModel === null ? null : { id: selectedModel }}
           modelsLoading={modelsLoading}
           onModelChange={handleModelChange}
+          mode={{ mode, restricted: false, onModeChange: setModeChoice }}
           newChat
           offerFormats
           autoFocus

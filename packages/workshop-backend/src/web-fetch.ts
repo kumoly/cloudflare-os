@@ -1,14 +1,16 @@
 // Built-in WebFetch capability for the agent.
 //
-// Provides an HTTP GET against public HTTPS URLs, or in a workspace that has observed restricted
-// data, against only the hosts an admin trusts (see WebFetchEnv.allowedHosts). There is
+// Provides an HTTP GET against public HTTPS URLs, sent through a FetchLoopback (see
+// fetch-loopback.ts), which applies the workspace's fetch policy to every hop: in a workspace that
+// has observed restricted data, only the hosts an admin trusts are reachable. There is
 // intentionally no support for POST/PUT/DELETE/PATCH or for forwarding credentials.
 //
 // Document-to-Markdown conversion is delegated to Cloudflare Workers AI's
 // `env.WORKERS_AI.toMarkdown()` utility, which handles HTML, PDF, DOCX, XLSX/XLS, ODT/ODS,
 // CSV, XML, and Apple Numbers documents. Image conversion is intentionally NOT exposed here
 // because it uses paid Workers AI models. Plain-text, JSON, and other unknown content types
-// pass through unconverted.
+// pass through unconverted. Without Workers AI, HTML uses the local reader; other supported
+// documents fail explicitly rather than returning binary content as text.
 //
 // SSRF protection: relies on workerd's post-DNS-lookup IP address filtering. The
 // `global_fetch_strictly_public` compatibility flag (set in wrangler.jsonc) restricts
@@ -20,20 +22,17 @@
 // only takes effect in production -- an acceptable tradeoff for dev.
 
 import type { AiGatewayConfig } from "./ai-gateway";
+import { htmlToReadableText } from "./web-fetch-html";
 
 /**
  * The bits of the Workers AI binding and gateway config that `webFetch` needs. Kept narrow
  * so the caller can pass a stub in tests without constructing a full Cloudflare.Env.
  */
 export type WebFetchEnv = {
-  ai: Ai;
+  ai?: Ai;
   gateway: AiGatewayConfig | null;
-  /**
-   * The only hosts the fetch may reach, redirects included, or undefined for any public host. Set
-   * in a workspace that has observed restricted data, where URLs with a query string or a
-   * `/cdn-cgi/` path are refused too.
-   */
-  allowedHosts?: ReadonlySet<string>;
+  /** Sends each request: a FetchLoopback for the chat, which decides what it may reach. */
+  fetcher: Fetcher;
 };
 
 export type WebFetchInput = {
@@ -41,7 +40,8 @@ export type WebFetchInput = {
   /**
    * If true, return the exact response bytes (decoded as UTF-8) without any document
    * conversion. If false or omitted, supported document formats (HTML, PDF, DOCX, ...) are
-   * converted to Markdown via env.WORKERS_AI.toMarkdown().
+   * converted to Markdown via env.WORKERS_AI.toMarkdown(). Without that binding, HTML is
+   * extracted locally; other supported document formats require a configured converter.
    */
   raw?: boolean;
   /** Caller-requested cap on body length (characters). Server enforces its own hard cap on top. */
@@ -54,16 +54,35 @@ export type WebFetchResult = {
   contentType: string;
   body: string;
   truncated: boolean;
+  /** Present on agent-facing pages; offsets count UTF-16 code units of converted text. */
+  page?: {
+    startChar: number;
+    nextStartChar: number | null;
+    contentHash: string;
+    inputTruncated: boolean;
+  };
 };
 
 // Hard server-side limits.
 const HARD_MAX_BYTES = 5 * 1024 * 1024;     // 5 MiB after which we always truncate
 const DEFAULT_MAX_BYTES = 1 * 1024 * 1024;  // 1 MiB default cap when caller didn't specify
 const FETCH_TIMEOUT_MS = 30_000;
-const USER_AGENT = "GadgetsWebFetch/1.0";
 // The Fetch standard's limit, which `redirect: "follow"` applies too.
 const MAX_REDIRECTS = 20;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/**
+ * The `accept` header `webFetch` sends, and the only caller header a FetchLoopback sends in a
+ * workspace that has observed restricted data.
+ */
+export const WEB_FETCH_ACCEPT =
+    "text/markdown,text/html;q=0.9,text/plain;q=0.9,application/json;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8";
+
+/** Marks a FetchLoopback's refusal, as `denied` or `approval-requested` (see fetch-loopback.ts). */
+export const FETCH_REFUSED_HEADER = "cloudflare-os-fetch-refused";
+
+/** Names the URL a FetchLoopback's response came from, when it followed redirects itself. */
+export const FETCH_URL_HEADER = "cloudflare-os-fetch-url";
+
 // A `cdn-cgi` segment anywhere in the path, since an origin may resolve `..` before routing it.
 const CDN_CGI_PATH = /(^|[/\\])cdn-cgi([/\\]|$)/i;
 
@@ -124,27 +143,23 @@ export function validateWebFetchUrl(input: string, allowedHosts?: ReadonlySet<st
   return parsed;
 }
 
-// GET `url`, following redirects by hand so that each one passes validateWebFetchUrl. Resolves to
-// the final response and the URL it came from.
-async function fetchFollowingRedirects(
+/** The `location` of a redirect a client follows, or null if `response` is not one. */
+export function redirectLocation(response: Response): string | null {
+  return REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+}
+
+/**
+ * Requests `url` with `send`, following redirects by hand so that each hop passes
+ * validateWebFetchUrl before it is sent. Resolves to the final response and the URL it came from.
+ */
+export async function fetchFollowingRedirects(
   url: URL,
-  allowedHosts: ReadonlySet<string> | undefined,
-  signal: AbortSignal,
+  send: (url: URL) => Promise<Response>,
 ): Promise<{ response: Response; url: URL }> {
   for (let redirects = 0; ; ++redirects) {
-    const response = await fetch(url.toString(), {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        "user-agent": USER_AGENT,
-        "accept": "text/markdown,text/html;q=0.9,text/plain;q=0.9,application/json;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      },
-      signal,
-    });
-    const location = response.headers.get("location");
-    if (!REDIRECT_STATUSES.has(response.status) || location === null) {
-      return { response, url };
-    }
+    const response = await send(url);
+    const location = redirectLocation(response);
+    if (location === null) return { response, url };
 
     await response.body?.cancel();
     if (redirects === MAX_REDIRECTS) {
@@ -155,7 +170,7 @@ async function fetchFollowingRedirects(
       throw new Error(`The site redirected to an invalid URL: ${location}`);
     }
     try {
-      url = validateWebFetchUrl(next.href, allowedHosts);
+      url = validateWebFetchUrl(next.href);
     } catch (err) {
       throw new Error(`The site redirected to ${next.href}, which is not allowed: ` +
           (err instanceof Error ? err.message : String(err)), { cause: err });
@@ -280,6 +295,13 @@ async function convertToMarkdown(
     return null;
   }
 
+  if (!env.ai) {
+    if (mime === "text/html" || mime === "application/xhtml+xml") {
+      return htmlToReadableText(decodeUtf8(bytes), url);
+    }
+    throw new Error(`Document conversion is unavailable for ${mime}: WORKERS_AI is not configured.`);
+  }
+
   // Build a name from the URL path so toMarkdown's format detection has a hint.
   const pathBasename = url.pathname.split("/").filter(Boolean).pop() || "document";
 
@@ -310,20 +332,6 @@ async function convertToMarkdown(
 }
 
 
-
-// Parse the Content-Signal response header (https://contentsignals.org/) and check whether
-// a specific signal is present and set to "no". The header is a comma-separated list of
-// key=value pairs, e.g. `ai-train=yes, search=yes, ai-input=no`.
-function contentSignalDenies(response: Response, signal: string): boolean {
-  const header = response.headers.get("content-signal");
-  if (!header) return false;
-  for (const part of header.split(",")) {
-    const [key, value] = part.split("=").map((s) => s.trim().toLowerCase());
-    if (key === signal && value === "no") return true;
-  }
-  return false;
-}
-
 /**
  * Format a `WebFetchResult` as a single string for the agent: a small YAML frontmatter
  * header followed by `---` then the body. This is friendlier to LLMs than a JSON-wrapped
@@ -336,6 +344,12 @@ export function formatWebFetchResult(result: WebFetchResult): string {
     `status: ${result.status}`,
     `content-type: ${result.contentType || "(unspecified)"}`,
     `truncated: ${result.truncated}`,
+    ...(result.page ? [
+      `startChar: ${result.page.startChar}`,
+      `nextStartChar: ${result.page.nextStartChar}`,
+      `contentHash: ${result.page.contentHash}`,
+      `inputTruncated: ${result.page.inputTruncated}`,
+    ] : []),
     "---",
     "",
     result.body,
@@ -343,11 +357,59 @@ export function formatWebFetchResult(result: WebFetchResult): string {
   return lines.join("\n");
 }
 
+/** Slices a bounded fetch for the model, pinning continuation to the same fetched content. */
+export async function pageWebFetchResult(
+  result: WebFetchResult,
+  input: { startChar?: number; expectedContentHash?: string },
+  maxChars: number,
+): Promise<WebFetchResult> {
+  const start = input.startChar ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0 || start > result.body.length)
+    throw new Error("Invalid webFetch startChar; use the returned nextStartChar.");
+  if (start > 0 && !input.expectedContentHash)
+    throw new Error("Continuing webFetch requires the previous contentHash as expectedContentHash.");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
+    JSON.stringify([result.finalUrl, result.status, result.contentType, result.truncated, result.body]),
+  ));
+  const contentHash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  if (input.expectedContentHash && input.expectedContentHash !== contentHash)
+    throw new Error("Page content changed since the previous read. Restart at startChar 0; do not combine versions.");
+  const first = result.body.charCodeAt(start);
+  if (start > 0 && first >= 0xdc00 && first <= 0xdfff &&
+      result.body.charCodeAt(start - 1) >= 0xd800 && result.body.charCodeAt(start - 1) <= 0xdbff)
+    throw new Error("startChar splits a Unicode character; use the returned nextStartChar.");
+  let end = Math.min(result.body.length, start + maxChars);
+  // Account for the complete header (including continuation offsets), not only body text.
+  for (;;) {
+    const last = result.body.charCodeAt(end - 1);
+    if (end < result.body.length && last >= 0xd800 && last <= 0xdbff) --end;
+    const page = {
+      ...result,
+      body: result.body.slice(start, end),
+      truncated: result.truncated || end < result.body.length,
+      page: {
+        startChar: start,
+        nextStartChar: end < result.body.length ? end : null,
+        contentHash,
+        inputTruncated: result.truncated,
+      },
+    };
+    const overflow = formatWebFetchResult(page).length - maxChars;
+    if (overflow <= 0) return page;
+    end -= overflow;
+    if (end <= start) throw new Error("webFetch response metadata exceeds the tool output limit.");
+  }
+}
+
+/**
+ * Fetches `input.url` through `env.fetcher`. Resolves to the page, or, where the fetcher asked the
+ * user to approve a URL, to the message telling the agent so; its turn then ends.
+ */
 export async function webFetch(
   env: WebFetchEnv,
   input: WebFetchInput,
-): Promise<WebFetchResult> {
-  const requested = validateWebFetchUrl(input.url, env.allowedHosts);
+): Promise<WebFetchResult | { approvalMessage: string }> {
+  const requested = validateWebFetchUrl(input.url);
 
   const requestedMax = input.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxBytes = Math.min(
@@ -361,8 +423,13 @@ export async function webFetch(
   let response: Response;
   let finalUrl: URL;
   try {
-    ({ response, url: finalUrl } =
-        await fetchFollowingRedirects(requested, env.allowedHosts, abortController.signal));
+    ({ response, url: finalUrl } = await fetchFollowingRedirects(requested, url =>
+        env.fetcher.fetch(url.href, {
+          method: "GET",
+          redirect: "manual",
+          headers: { "accept": WEB_FETCH_ACCEPT },
+          signal: abortController.signal,
+        })));
   } catch (err) {
     if (abortController.signal.aborted) {
       throw new Error(`Fetch timed out after ${FETCH_TIMEOUT_MS}ms`, { cause: err });
@@ -372,23 +439,26 @@ export async function webFetch(
     clearTimeout(timeoutId);
   }
 
+  const refused = response.headers.get(FETCH_REFUSED_HEADER);
+  if (refused !== null) {
+    const message = await response.text();
+    if (refused === "approval-requested") return { approvalMessage: message };
+    throw new Error(finalUrl.href === requested.href ? message
+        : `The site redirected to ${finalUrl.href}, which is not allowed: ${message}`);
+  }
+  // The fetcher follows an approved URL's redirects itself.
+  finalUrl = new URL(response.headers.get(FETCH_URL_HEADER) ?? finalUrl);
+
   const contentType = response.headers.get("content-type") ?? "";
 
-  // Respect the Content-Signal header (https://contentsignals.org/). If the site
-  // explicitly sets `ai-input=no`, we must not feed its content to the AI agent.
-  if (contentSignalDenies(response, "ai-input")) {
-    try {
-      await response.body?.cancel();
-    } catch {
-      // Ignore.
-    }
-    throw new Error(
-      `The site at ${finalUrl} sets Content-Signal: ai-input=no, indicating that ` +
-        `it does not permit its content to be used as AI input.`,
-    );
-  }
-
-  const { bytes, truncated } = await readBodyCapped(response, maxBytes);
+  // A page's scripts/head can exceed the output budget before any readable text appears.
+  // Only the local HTML reader separates the bounded input budget from the requested output cap.
+  const mime = baseContentType(contentType);
+  const localHtml = !input.raw && !env.ai &&
+    (mime === "text/html" || mime === "application/xhtml+xml");
+  const { bytes, truncated: inputTruncated } = await readBodyCapped(
+    response, localHtml ? HARD_MAX_BYTES : maxBytes,
+  );
 
   let body: string;
   if (input.raw) {
@@ -396,6 +466,14 @@ export async function webFetch(
   } else {
     const md = await convertToMarkdown(env, bytes, contentType, finalUrl);
     body = md !== null ? md : decodeUtf8(bytes);
+  }
+
+  let truncated = inputTruncated;
+  if (localHtml && body.length > maxBytes) {
+    // Avoid returning half of a UTF-16 surrogate pair.
+    const last = body.charCodeAt(maxBytes - 1);
+    body = body.slice(0, last >= 0xd800 && last <= 0xdbff ? maxBytes - 1 : maxBytes);
+    truncated = true;
   }
 
   return {
