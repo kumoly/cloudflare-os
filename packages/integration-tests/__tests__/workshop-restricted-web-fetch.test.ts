@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RpcStub } from "capnweb";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { AdminApi } from "@gadgets/workshop-shared/api";
@@ -25,6 +26,7 @@ const REDIRECTS: Record<string, string> = {
   [`https://${TRUSTED_HOST}/moved`]: `https://${OTHER_HOST}/moved-here`,
   [`https://${OTHER_HOST}/approved-redirect`]: `https://${THIRD_HOST}/landing`,
 };
+const LONG_PAGE = "x".repeat(70_000) + "Tail evidence beyond the first tool response.";
 const webRequests: string[] = [];
 const userAgents = new Set<string | null>();
 const web: Handler = (url, _method, headers) => {
@@ -33,7 +35,7 @@ const web: Handler = (url, _method, headers) => {
   userAgents.add(headers.get("user-agent"));
   const location = REDIRECTS[url.href];
   if (location !== undefined) return new Response(null, { status: 302, headers: { location } });
-  return new Response(PAGE, { headers: { "content-type": "text/plain" } });
+  return new Response(url.pathname === "/long-page" ? LONG_PAGE : PAGE, { headers: { "content-type": "text/plain" } });
 };
 const network = new NetworkInterceptor({ handlers: [models.handler, web] });
 
@@ -305,4 +307,28 @@ it("asks the user before a sub-agent fetches a URL the trusted hosts refuse", as
   } finally {
     await admin.setRestrictedWebFetchApprovals(false);
   }
+});
+
+
+it("continues long pages through the real agent tool and rechecks access on every segment", async () => {
+  const url = `https://${TRUSTED_HOST}/long-page`;
+  const hash = createHash("sha256").update(JSON.stringify([url, 200, "text/plain", false, LONG_PAGE])).digest("hex");
+  const next = {url, startChar: 70_000, expectedContentHash: hash};
+  const model = models.script([
+    fetchStep("first-segment", url),
+    {toolCall: {id: "last-segment", name: "webFetch", arguments: next}},
+    {toolCall: {id: "changed-segment", name: "webFetch", arguments: {...next, expectedContentHash: "0".repeat(64)}}},
+    READ_RESTRICTED,
+    {toolCall: {id: "blocked-segment", name: "webFetch", arguments: next}},
+    {text: "Done."},
+  ]);
+  await using session = await openSession(model);
+  const turn = await session.runTurn("Read two page segments, then check fingerprint and authorization refusals.");
+  expect(turn.outcome).toEqual({status: "completed"});
+  expect(model.requests).toHaveLength(6);
+  expect(model.requests[1]).toMatchObject(toolResult("first-segment", "nextStartChar:"));
+  expect(model.requests[2]).toMatchObject(toolResult("last-segment", "Tail evidence beyond the first tool response."));
+  expect(model.requests[2]).toMatchObject(toolResult("last-segment", "nextStartChar: null"));
+  expect(model.requests[3]).toMatchObject(toolResult("changed-segment", "Page content changed"));
+  expect(model.requests[5]).toMatchObject(toolResult("blocked-segment", "prohibited from fetching"));
 });

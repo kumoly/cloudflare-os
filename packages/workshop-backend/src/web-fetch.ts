@@ -54,6 +54,13 @@ export type WebFetchResult = {
   contentType: string;
   body: string;
   truncated: boolean;
+  /** Present on agent-facing pages; offsets count UTF-16 code units of converted text. */
+  page?: {
+    startChar: number;
+    nextStartChar: number | null;
+    contentHash: string;
+    inputTruncated: boolean;
+  };
 };
 
 // Hard server-side limits.
@@ -337,11 +344,61 @@ export function formatWebFetchResult(result: WebFetchResult): string {
     `status: ${result.status}`,
     `content-type: ${result.contentType || "(unspecified)"}`,
     `truncated: ${result.truncated}`,
+    ...(result.page ? [
+      `startChar: ${result.page.startChar}`,
+      `nextStartChar: ${result.page.nextStartChar}`,
+      `contentHash: ${result.page.contentHash}`,
+      `inputTruncated: ${result.page.inputTruncated}`,
+    ] : []),
     "---",
     "",
     result.body,
   ];
   return lines.join("\n");
+}
+
+/** Slices a bounded fetch for the model, pinning continuation to the same fetched content. */
+export async function pageWebFetchResult(
+  result: WebFetchResult,
+  input: { startChar?: number; expectedContentHash?: string },
+  maxChars: number,
+): Promise<WebFetchResult> {
+  const start = input.startChar ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0 || start > result.body.length)
+    throw new Error("Invalid webFetch startChar; use the returned nextStartChar.");
+  if (start > 0 && !input.expectedContentHash)
+    throw new Error("Continuing webFetch requires the previous contentHash as expectedContentHash.");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
+    JSON.stringify([result.finalUrl, result.status, result.contentType, result.truncated, result.body]),
+  ));
+  const contentHash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  if (input.expectedContentHash && input.expectedContentHash !== contentHash)
+    throw new Error("Page content changed since the previous read. Restart at startChar 0; do not combine versions.");
+  const first = result.body.charCodeAt(start);
+  if (start > 0 && first >= 0xdc00 && first <= 0xdfff &&
+      result.body.charCodeAt(start - 1) >= 0xd800 && result.body.charCodeAt(start - 1) <= 0xdbff)
+    throw new Error("startChar splits a Unicode character; use the returned nextStartChar.");
+  let end = Math.min(result.body.length, start + maxChars);
+  // Account for the complete header (including continuation offsets), not only body text.
+  for (;;) {
+    const last = result.body.charCodeAt(end - 1);
+    if (end < result.body.length && last >= 0xd800 && last <= 0xdbff) --end;
+    const page = {
+      ...result,
+      body: result.body.slice(start, end),
+      truncated: result.truncated || end < result.body.length,
+      page: {
+        startChar: start,
+        nextStartChar: end < result.body.length ? end : null,
+        contentHash,
+        inputTruncated: result.truncated,
+      },
+    };
+    const overflow = formatWebFetchResult(page).length - maxChars;
+    if (overflow <= 0) return page;
+    end -= overflow;
+    if (end <= start) throw new Error("webFetch response metadata exceeds the tool output limit.");
+  }
 }
 
 /**

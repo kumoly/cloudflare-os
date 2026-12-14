@@ -416,6 +416,93 @@ test("gap-driven review dispatches bounded followup and preserves prior report v
     before.report.answer,
   );
 });
+test("exhausted followup wave rejects an interim answer and accepts a corrected final memo", async () => {
+  const h = generalHarness(), r = await planned(h);
+  const id = await h.calls[1].cb.source(sourceInput);
+  await h.calls[1].cb.submit(generalReport(id));
+  await h.drain();
+  assert.equal(h.calls[2].task.followupCapacity, 2);
+  assert.equal(h.calls[2].task.finalReview, false);
+  await h.calls[2].cb.submit({ ...generalReport(id), followups: ["Verify maintenance cost"] });
+  await h.drain();
+  await h.calls[3].cb.submit(generalReport(id));
+  await h.drain();
+  const reviewer = h.calls[4];
+  assert.equal(reviewer.task.followupCapacity, 0);
+  assert.equal(reviewer.task.finalReview, true);
+  assert.match(reviewer.task.instructions, /standalone research memo/);
+  assert.match(reviewer.task.instructions, /at most 16 findings/);
+  const interim = { ...generalReport(id), answer: "Another reviewer should continue checking costs.", followups: ["Check costs again"] };
+  const before = h.db.prepare("SELECT state FROM research WHERE id=?").get(r.researchId).state;
+  await assert.rejects(reviewer.cb.submit(interim), /Final review.*still running.*standalone/);
+  // The rejected request publishes nothing and does not consume a job, wave or report version.
+  assert.equal(h.db.prepare("SELECT state FROM research WHERE id=?").get(r.researchId).state, before);
+  assert.equal((await h.service.getReport({ researchId: r.researchId })).report, null);
+  assert.equal((await h.service.getResearch({ researchId: r.researchId })).jobs.at(-1).status, "running");
+  const corrected = generalReport(id);
+  corrected.answer = "Ventilation supplies fresh air; filters need maintenance. Maintenance cost is unknown from the available evidence.";
+  corrected.gaps = ["Maintenance cost remains unknown"];
+  corrected.coverage[1].status = "insufficient";
+  corrected.coverage[1].explanation = "Maintenance is supported, but its cost is unverified";
+  await reviewer.cb.submit(corrected);
+  await reviewer.cb.submit(corrected);
+  const report = (await h.service.getReport({ researchId: r.researchId })).report;
+  assert.equal(report.answer, corrected.answer);
+  assert.equal(report.version, 1);
+  assert.equal((await h.service.getResearch({ researchId: r.researchId })).status, "partial");
+  assert.equal(h.calls.length, 5);
+});
+
+test("followup capacity reserves final synthesis and supports old saved jobs", async () => {
+  const h = generalHarness(), r = await planned(h);
+  const id = await h.calls[1].cb.source(sourceInput);
+  const state = JSON.parse(h.db.prepare("SELECT state FROM research WHERE id=?").get(r.researchId).state);
+  // Model earlier failed dispatches; old saved jobs have no new task contract fields.
+  state.used = 5;
+  delete state.followups;
+  h.db.prepare("UPDATE research SET state=? WHERE id=?").run(JSON.stringify(state), r.researchId);
+  h.reopen();
+  await h.calls[1].cb.submit(generalReport(id));
+  await h.drain();
+  const first = h.calls[2];
+  assert.equal(first.task.followupCapacity, 1);
+  assert.equal(first.task.finalReview, false);
+  await assert.rejects(first.cb.submit({ ...generalReport(id), followups: ["One", "Two"] }), /Only 1 followup assignment/);
+  assert.equal((await h.service.getReport({ researchId: r.researchId })).report, null);
+  await first.cb.submit({ ...generalReport(id), followups: ["One"] });
+  await h.drain();
+  await h.calls[3].cb.submit(generalReport(id));
+  await h.drain();
+  assert.equal(h.calls[4].task.finalReview, true);
+  assert.equal(h.calls[4].task.followupCapacity, 0);
+  await h.calls[4].cb.submit(generalReport(id));
+  const result = await h.service.getResearch({ researchId: r.researchId });
+  assert.equal(result.diagnostics.attempts, 8);
+  assert.equal(result.status, "complete");
+});
+
+test("submission rechecks capacity rather than trusting an earlier dispatched task", async () => {
+  const h = generalHarness(), r = await planned(h);
+  const id = await h.calls[1].cb.source(sourceInput);
+  await h.calls[1].cb.submit(generalReport(id));
+  await h.drain();
+  const reviewer = h.calls[2];
+  assert.equal(reviewer.task.followupCapacity, 2);
+  const state = JSON.parse(h.db.prepare("SELECT state FROM research WHERE id=?").get(r.researchId).state);
+  state.used = 7;
+  h.db.prepare("UPDATE research SET state=? WHERE id=?").run(JSON.stringify(state), r.researchId);
+  await assert.rejects(reviewer.cb.submit({ ...generalReport(id), followups: ["Another branch"] }), /Final review/);
+  assert.equal((await h.service.getReport({ researchId: r.researchId })).report, null);
+  const tooMany = generalReport(id);
+  tooMany.findings = Array.from({ length: 17 }, () => tooMany.findings[0]);
+  await assert.rejects(reviewer.cb.submit(tooMany), /at most 16/);
+  const corrected = generalReport(id);
+  corrected.findings.push(...Array.from({ length: 14 }, () => corrected.findings[0]));
+  await reviewer.cb.submit(corrected);
+  assert.equal((await h.service.getResearch({ researchId: r.researchId })).status, "complete");
+  assert.equal(h.calls.length, 3);
+});
+
 test("lost callback resumes once after reopening and late prior attempt is rejected", async () => {
   const h = generalHarness(),
     r = await planned(h),
@@ -559,7 +646,7 @@ test("search failure records safe diagnostics and a new round can use a repaired
   };
   await assert.rejects(
     h.calls[1].cb.search("ventilation evidence"),
-    /verify the SEARCH connection/,
+    /search_failed/,
   );
   const failed = await h.service.getResearch({ researchId: r.researchId });
   assert.equal(failed.diagnostics.searchCalls, 1);
@@ -645,4 +732,50 @@ test("stop stays available after a mutation and unchanged cached refresh", async
   assert.equal(nodes.get("stop").disabled, false);
   await ui.act("stopResearch", { researchId: state.researchId });
   assert.equal(nodes.get("stop").disabled, true);
+});
+
+
+test("search failure categories preserve actionable safe messages without vendor details", async () => {
+  for (const [error, code] of [
+    ["DuckDuckGo returned a verification challenge; search is unavailable.", "search_challenged"],
+    ["DuckDuckGo rate limited search; try again later.", "search_rate_limited"],
+    ["DuckDuckGo account revoked.", "search_revoked"],
+    ["DuckDuckGo request failed or timed out.", "search_network"],
+    ["DuckDuckGo returned an unrecognized search page.", "search_response"],
+    ["unknown private vendor body", "search_failed"],
+  ]) {
+    const h = generalHarness(), r = await planned(h);
+    h.service.env.SEARCH.search = async () => { throw Error(error + " PRIVATE-BODY"); };
+    await assert.rejects(h.calls[1].cb.search("query"), e => e.message.startsWith(code) && !e.message.includes("PRIVATE-BODY"));
+    const state = await h.service.getResearch({researchId:r.researchId});
+    assert.equal(state.diagnostics.toolFailures[0].code, code);
+    assert.ok(!JSON.stringify(state).includes("PRIVATE-BODY"));
+  }
+});
+
+test("citation and finding labels remain stable across pages, reopen and followup", async () => {
+  const h = generalHarness(), r = await planned(h);
+  const cb = h.calls[1].cb;
+  const ids = [];
+  for (let i=0; i<7; i++) ids.push(await cb.source({...sourceInput, url:`https://example.org/page-${i}`}));
+  await cb.submit(generalReport(ids[0]));
+  await h.drain();
+  const review = h.calls.at(-1).cb;
+  const final = generalReport(ids[0]);
+  final.findings = ids.map((sourceId, i) => ({...final.findings[0], claim:`Finding ${i}`, refs:[{sourceId,quote:"Ventilation brings fresh air."}]}));
+  final.answer = "Ventilation helps [S1], with independently listed sources [S7].";
+  await assert.rejects(review.submit({...final, answer:"Unsupported label [S99]."}), /Inline source label/);
+  assert.equal((await h.service.getReport(r)).report, null);
+  await review.submit(final);
+  const first = await h.service.getReport(r);
+  const second = await h.service.getReport({...r,cursor:first.nextCursor});
+  assert.equal(first.report.findings[0].findingLabel,"F1");
+  assert.equal(second.report.findings[0].findingLabel,"F7");
+  assert.equal(second.report.findings[0].refs[0].citationLabel,"S7");
+  assert.equal(second.sources[0].citationLabel,"S7");
+  h.reopen();
+  assert.deepEqual(await h.service.getReport(r), first);
+  await h.service.continueResearch({...r,message:"More detail"},meta(2));
+  await h.drain();
+  assert.deepEqual(await h.service.getReport({...r,version:1}), first);
 });
