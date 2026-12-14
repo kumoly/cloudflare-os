@@ -2034,9 +2034,9 @@ it('starts a section on the next sheet when the sheet it starts on has no line l
   expect(sheets()[0].querySelectorAll('.col > *')).toHaveLength(full)
   expect(sheets()[1].querySelectorAll('.col')).toHaveLength(2)
   expect(text(sheets()[1].querySelector('.col > *')!)).toBe(lines[full])
-  const lefts = (found: HTMLElement[]) => [...found[1].querySelectorAll('.col')].map(column => Math.round(column.getBoundingClientRect().left))
+  const lefts = (found: HTMLElement[]) => [...found[1].querySelectorAll('.col')].map(column => column.getBoundingClientRect().left)
   const [first, second] = lefts(sheets())
-  expect(second - first).toBe(Math.round(260 * POINT))
+  expect(Math.round(second - first)).toBe(Math.round(260 * POINT))
   frame!.remove()
 
   // A section read from the right fills the column on the right first, the gap still between them.
