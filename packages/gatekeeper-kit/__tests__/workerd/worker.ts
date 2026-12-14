@@ -4,6 +4,7 @@ import { DurableObject, RpcTarget, WorkerEntrypoint, type RpcStub } from "cloudf
 import { HookRegistry } from "../../src/hook-registry";
 import { ObserverTracker } from "../../src/observers";
 export { ConformanceAccount, ConformanceResource, ConformanceVerifier } from "./conformance/gatekeeper";
+export { BranchGatekeeper } from "./branch-gatekeeper";
 
 type VerifierProps = { allowed: readonly string[]; dropVerdicts?: number };
 
@@ -128,6 +129,9 @@ export class HookHost extends DurableObject {
     this.#received.push(message);
   }
 }
+
+/** Nothing but real Durable Object storage, for suites that run inside it with `runInDurableObject`. */
+export class StorageHost extends DurableObject {}
 
 export default {
   fetch: () => new Response("fixture", { status: 404 }),

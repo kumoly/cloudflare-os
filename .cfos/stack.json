@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "upstream": "cloudflare/cloudflare-os",
   "fork": "kumoly/cloudflare-os",
-  "upstreamBase": "27888f048a4278cce3a71c462924a5435dab614d",
+  "upstreamBase": "5faafb4512d24e8391038c1d60676ad0ca36e757",
   "integrationBranch": "cfos/main",
   "compatibilityCommits": [
     {

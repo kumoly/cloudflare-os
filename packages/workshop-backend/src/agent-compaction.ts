@@ -70,12 +70,21 @@ export function shouldCompactChat(contextTokens: number, inputBudget: number): b
 /**
  * True when the chat's newest message is `/compact`. Such a turn compacts and then ends instead of
  * prompting the model. Both the agent and the turn loop derive this from the log rather than
- * passing a flag, so a turn resumed after a restart still behaves the same.
+ * passing a flag, so a turn resumed after a restart still behaves the same. Records that ask
+ * nothing of the model don't count: errors, textless nudges, and `changes` (a user's edits, saved
+ * as a turn or Retry starts). So a Retry or Continue of a failed or stopped `/compact` reruns it.
+ * Takes the log newest first, so a storage cursor stops at the first record that decides it.
  */
-export function isCompactionTurn(messages: AiChatMessage[]): boolean {
-  let last = messages.at(-1);
-  return last?.type === "slashCommand" && last.request.id.builtin === true &&
-      last.request.id.commandId === "compact";
+export function isCompactionTurn(newestFirst: Iterable<AiChatMessage>): boolean {
+  for (let msg of newestFirst) {
+    if (msg.type === "error" || msg.type === "changes" ||
+        (msg.type === "agentNudge" && msg.text === undefined)) {
+      continue;
+    }
+    return msg.type === "slashCommand" && msg.request.id.builtin === true &&
+        msg.request.id.commandId === "compact";
+  }
+  return false;
 }
 
 /** A user or gadget message that prompted a turn, rather than one that steered a running turn. */
@@ -85,14 +94,25 @@ export function isTurnPrompt(message: AiChatMessage): boolean {
 }
 
 /**
- * A message that begins an agent turn: the user or a gadget prompted, a callback or nudge arrived,
- * or an accepted connection or approved web fetch resumed the agent. Each produces a `user` model
- * message, so cutting here keeps the retained messages from opening mid-turn.
+ * A message that ends the search back through a chat's log for decisions the current turn has
+ * not consumed: a prompt, a callback, a nudge or a built-in /compact.
+ */
+export function isDecisionBoundary(msg: AiChatMessage): boolean {
+  return msg.type === "agentCallback" || msg.type === "agentNudge" ||
+      (msg.type === "slashCommand" && msg.request.id.builtin === true &&
+       msg.request.id.commandId === "compact") || isTurnPrompt(msg);
+}
+
+/**
+ * A message that begins an agent turn: the user or a gadget prompted, a callback or a nudge with
+ * text arrived, or an accepted connection or approved web fetch resumed the agent. Each produces a
+ * `user` model message, so cutting here keeps the retained messages from opening mid-turn.
  */
 export function startsAgentTurn(message: AiChatMessage): boolean {
   switch (message.type) {
     case "message": return isTurnPrompt(message);
-    case "agentCallback": case "agentNudge": return true;
+    case "agentCallback": return true;
+    case "agentNudge": return message.text !== undefined;
     case "connectionRequest": return message.state === "accepted";
     case "webFetchRequest": return message.state === "approved";
     default: return false;
@@ -287,10 +307,13 @@ export function buildSummaryPrompt(
  * Choose the first sequence to retain, or undefined if the boundary cannot advance. `contextTokens`
  * must be positive: the caller supplies an estimate when provider usage is unavailable.
  * `protectedFromSequence` is the first sequence holding state the checkpoint cannot own.
+ * `retainFrom` is the earliest sequence the retained tail may start at, when one is required: the
+ * first after the attachments a prompt has too many of (see the replay in agent.ts).
  */
 export function findCompactionBoundary(
     projection: CompactionProjectionMessage[], inputBudget: number, contextTokens: number,
-    compactedTo = 0, protectedFromSequence?: number): number | undefined {
+    compactedTo = 0, protectedFromSequence?: number, retainFrom?: number, atRoleChange = false)
+    : number | undefined {
   // Walk backward until the retained messages fill the target budget, then move the cut to a record
   // boundary. Provider tokenizers differ, so character weights divide the measured token count among
   // messages; the weights affect only where the cut lands.
@@ -306,6 +329,11 @@ export function findCompactionBoundary(
 
   while (keepFrom >= 0 && !projection[keepFrom].canCut) --keepFrom;
   let sequence = projection[keepFrom]?.sequence;
+  // A required start moves the cut to the first record at or after it, unless the budget cuts later.
+  if (retainFrom !== undefined && !(sequence !== undefined && sequence >= retainFrom)) {
+    sequence = projection.find(entry => entry.canCut && entry.sequence !== undefined &&
+        entry.sequence >= retainFrom)?.sequence;
+  }
   // The walk runs off the front when one record fills the budget alone, and when the prompt is
   // already under the target -- which is every explicit `/compact` on a short chat. Falling back to
   // the newest cut summarizes all but the last record, so the command always does what it says.
@@ -316,8 +344,31 @@ export function findCompactionBoundary(
 
   let boundary = protectedFromSequence === undefined
       ? sequence : Math.min(sequence, protectedFromSequence);
+  if (atRoleChange) {
+    // Anthropic's native compaction merges the first kept message into the last summarized one
+    // when their roles match (a tool result is a user message to it), which voids the thinking it
+    // keeps: move the cut on to where the role changes, which summarizes more, as attachments
+    // need, but not past what must stay; else back to where it last changed, keeping what they
+    // require.
+    let start = projection.findIndex(entry => entry.sequence !== undefined && entry.sequence >= boundary);
+    let changesRole = (i: number) => i > 0 && projection[i].canCut === true &&
+        apiRole(projection[i - 1].message) !== apiRole(projection[i].message);
+    let index = start;
+    while (index >= 0 && index < projection.length && !changesRole(index)) ++index;
+    let moved = index >= 0 ? projection[index]?.sequence : undefined;
+    if (moved === undefined ||
+        (protectedFromSequence !== undefined && moved > protectedFromSequence)) {
+      index = start - 1;
+      while (index > 0 && !changesRole(index)) --index;
+      moved = changesRole(index) ? projection[index].sequence : undefined;
+      if (moved === undefined || (retainFrom !== undefined && moved < retainFrom)) return;
+    }
+    boundary = moved;
+  }
   return boundary > compactedTo ? boundary : undefined;
 }
+
+const apiRole = (message: Message) => message.role === "assistant" ? "assistant" : "user";
 
 /**
  * Fold state before `compactedTo` into a new checkpoint. `initialBindings` is the chat's seed
@@ -339,6 +390,10 @@ export function buildCompactionState(
         if (capsule.bindingName !== undefined && !chatBindings.has(capsule.bindingName)) {
           chatBindings.set(capsule.bindingName, {type: "workpiece", id: capsule.gatekeeperId});
         }
+      }
+      let {focus} = message;
+      if (focus?.bindingName !== undefined && !chatBindings.has(focus.bindingName)) {
+        chatBindings.set(focus.bindingName, {type: "workpiece", id: focus.gadgetId});
       }
       for (let call of message.toolCalls ?? []) {
         if (call.error) continue;

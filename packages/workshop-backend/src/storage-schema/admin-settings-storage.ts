@@ -10,9 +10,10 @@
 import { collection, createTypedStorage } from "@gadgets/typed-storage";
 import {
   DEFAULT_ADMIN_AUDIT_RETENTION_DAYS, DEFAULT_ADMIN_WORKSPACE_ACCESS, DEFAULT_BANNER_COLOR,
-  DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES, DEFAULT_UPDATE_MINIMUM_AGE_HOURS,
+  DEFAULT_FEEDBACK_REPORT_RETENTION_DAYS, DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,
+  DEFAULT_UPDATE_MINIMUM_AGE_HOURS,
   DEFAULT_UPDATE_NOTICE_SNOOZE_HOURS,
-  type AdminWorkspaceAccess,
+  type AdminContentRequest, type AdminWorkspaceAccess,
   type AiModelProvider, type AmbientGatekeeperMode, type BannerConfig, type BlueprintOutput,
   type BlueprintPublicInfo, type GatewayModel, type GatewayModelMode, type GatewayModelSettings,
   type ReasoningLevel,
@@ -67,9 +68,11 @@ export type AdminConfig = {
   ambientGatekeeperModes: Record<string, AmbientGatekeeperMode>;
   /**
    * The hosts `webFetch` may reach without asking in a workspace that has observed restricted data
-   * (see Overseer.authorizeWebFetch), as lowercase ASCII host names. A host
+   * (see OverseerImpl.authorizeFetch), as lowercase ASCII host names. A host
    * belongs here only if everyone who can see requests to it is cleared for that data: its logs,
-   * analytics and caches, and anything it fetches on a request's behalf.
+   * analytics and caches, and anything it fetches on a request's behalf. Code a gatekeeper hosts
+   * reaches these hosts without asking the workspace, which does not record those requests
+   * (see ApprovalQueue.getFetcher()).
    */
   restrictedWebFetchHosts: string[];
   /**
@@ -163,6 +166,9 @@ export type AdminConfig = {
   /** How many days admins chose to keep admin audit records. Held at or above
    * ADMIN_AUDIT_RETENTION_MIN_DAYS wherever it is enforced. */
   adminAuditRetentionDays: number;
+  /** How many days admins chose to keep feedback reports from their filing. Held at or above
+   * FEEDBACK_REPORT_RETENTION_MIN_DAYS wherever it is enforced. */
+  feedbackReportRetentionDays: number;
 };
 
 /**
@@ -221,6 +227,7 @@ export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   updateNoticeSnoozeHours: DEFAULT_UPDATE_NOTICE_SNOOZE_HOURS,
   adminWorkspaceAccess: DEFAULT_ADMIN_WORKSPACE_ACCESS,
   adminAuditRetentionDays: DEFAULT_ADMIN_AUDIT_RETENTION_DAYS,
+  feedbackReportRetentionDays: DEFAULT_FEEDBACK_REPORT_RETENTION_DAYS,
 };
 
 /**
@@ -240,6 +247,12 @@ export function makeAdminSettingsStorage(storage: DurableObjectStorage) {
       // Mirror of the currently-featured blueprint public records. The user DO owns the
       // authoritative featured bit; this DO keeps the publishable deployment-wide copy.
       featuredBlueprints: collection<BlueprintPublicInfo>()({
+        primaryKey: 'id',
+      }),
+
+      // The requests admins made to read a workspace's content without its owner, by id: the
+      // pending ones and, for a day after, the resolved ones.
+      contentAccessRequests: collection<AdminContentRequest>()({
         primaryKey: 'id',
       }),
     },

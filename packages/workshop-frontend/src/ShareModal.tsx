@@ -25,10 +25,10 @@ import { copyToClipboard } from './clipboard'
 import { isImeComposing } from './keyboardEvent'
 import { useServerConfig } from './ServerConfigContext'
 import { useUserDirectorySearch } from './features/user-directory/useUserDirectorySearch'
-import { GatekeeperIcon } from './components/GatekeeperIcon'
-import { useVendorBranding, type VendorBranding } from './useVendorBranding'
+import { useVendorBranding } from './useVendorBranding'
+import { ProtectedResourceList } from './ProtectedResourceList'
 import { ShareSnapshotPreview } from './ShareSnapshotPreview'
-import { getStoredSelectedModel } from './modelSelection'
+import { getStoredSelectedModel, newChatMode } from './modelSelection'
 import { logRpcFailure } from './rpcErrors'
 
 /**
@@ -109,6 +109,8 @@ type Props = {
   target: ShareTarget
   currentUser: AiChatAuthorInfo | null
   authenticatedApi: RpcStub<AuthenticatedApi>
+  /** Hears of each connection deleted from the workspace here, once its row is gone. */
+  onConnectionDeleted?: (gatekeeperId: WorkpieceId) => void
 }
 
 function formatRelativeTime(date: Date): string {
@@ -251,53 +253,9 @@ function DottedDivider() {
   return <hr className="mx-2 my-2 border-0 border-t border-dotted border-kumo-line" />
 }
 
-// What a recipient is asked to do before what they were given will open for them. Recipients
-// don't inherit the owner's connections: they must point their own account at each connection in
-// scope, so sharers should know that cost before they invite anyone.
-function ProtectedResourceList({
-  requirements,
-  failed,
-  vendorBranding,
-}: {
-  requirements: ObserverBindingNeed[]
-  failed: boolean
-  vendorBranding: Map<string, VendorBranding>
-}) {
-  if (failed) {
-    return (
-      <p className="text-[13px] leading-5 tracking-[-0.15px] text-kumo-subtle">
-        Couldn’t check which resources recipients will be asked to verify.
-      </p>
-    )
-  }
-  return (
-    <ul className="overflow-hidden rounded-2xl border border-kumo-line/80 bg-kumo-base p-2">
-      {requirements.map(requirement => (
-        <li key={requirement.gatekeeperId} className="flex min-w-0 items-center gap-3 rounded-xl px-2 py-2">
-          <GatekeeperIcon
-            vendorId={requirement.vendorId}
-            fallbackText={requirement.resourceTitle}
-            {...vendorBranding.get(requirement.vendorId)}
-            size={20}
-            className="h-10 w-10 rounded-xl"
-          />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-[14px] leading-5 font-medium tracking-[-0.25px] text-kumo-default">
-              {requirement.resourceTitle}
-            </p>
-            {requirement.resourceUrl && (
-              <p className="truncate text-[12px] leading-4 tracking-[-0.15px] text-kumo-subtle">
-                {requirement.resourceUrl}
-              </p>
-            )}
-          </div>
-        </li>
-      ))}
-    </ul>
-  )
-}
-
-export default function ShareModal({ open, onClose, overseer, metadata, target, currentUser, authenticatedApi }: Props) {
+export default function ShareModal({
+  open, onClose, overseer, metadata, target, currentUser, authenticatedApi, onConnectionDeleted,
+}: Props) {
   const toasts = useKumoToastManager()
   const [collaborators, setCollaborators] = useState<CollaboratorInfo[]>([])
   const [membershipStatus, setMembershipStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
@@ -899,13 +857,14 @@ export default function ShareModal({ open, onClose, overseer, metadata, target, 
     setCreatingDefaultLink(true)
     try {
       await createDefaultLink(access)
-      await loadData()
     } catch (err: unknown) {
       toasts.add({
         title: err instanceof Error && err.message ? err.message : 'Failed to turn on link sharing.',
         variant: 'error',
       })
     } finally {
+      // Even on failure: another tab may have made the default this one refused to duplicate.
+      await loadData()
       setCreatingDefaultLink(false)
     }
   }
@@ -1069,9 +1028,14 @@ export default function ShareModal({ open, onClose, overseer, metadata, target, 
   const revokeShareLink = async (target: Extract<ConfirmationTarget, { kind: 'revoke' }>) => {
     setConfirmationBusy(true)
     try {
-      // The new link first, so a failure can leave two links but never none.
-      if (target.replaceWith) await createDefaultLink(target.replaceWith)
-      await overseer.revokeShareLink(target.linkId, [...target.keepSet])
+      if (target.replaceWith) {
+        const { key, linkId } = await overseer.changeDefaultShareLink(
+          target.linkId, grantFor(gadgetId, target.replaceWith), [...target.keepSet])
+        // Kept so the first Copy needs no round trip, as createDefaultLink() does.
+        copiedUrlsRef.current.set(linkId, destinationUrl(metadata.id, gadgetId, key))
+      } else {
+        await overseer.revokeShareLink(target.linkId, [...target.keepSet])
+      }
       setConfirmationTarget(null)
       toasts.add({ title: target.replaceWith ? 'Link access changed.' : 'Share link revoked.', variant: 'success' })
     } catch (err: unknown) {
@@ -1103,7 +1067,8 @@ export default function ShareModal({ open, onClose, overseer, metadata, target, 
         toasts.add({ title: 'No AI models are available to fix the gadget.', variant: 'error' })
         return
       }
-      const chatId = await overseer.newChat(snapshotFixPrompt(target.title), modelId)
+      const chatId = await overseer.newChat(snapshotFixPrompt(target.title), modelId,
+        newChatMode(currentUser?.id, containsRestrictedData))
       onClose()
       navigate({
         to: '/workspace/$id',
@@ -1272,6 +1237,24 @@ export default function ShareModal({ open, onClose, overseer, metadata, target, 
               requirements={requirements ?? []}
               failed={requirementsFailed}
               vendorBranding={vendorBranding}
+              deletion={gadgetId === undefined ? {
+                overseer,
+                onDeleted: gatekeeperId => {
+                  const focused = document.activeElement
+                  flushSync(() => setRequirements(current =>
+                    current && current.filter(requirement => requirement.gatekeeperId !== gatekeeperId)))
+                  // The page closes with its last connection. Forget it was open, or a refresh
+                  // that lists a new connection would reopen it unasked.
+                  if (!resourcesButtonRef.current) setSubpage(current => current === 'resources' ? null : current)
+                  // Focus was on the deleted row, with no row left to take it, or on the page's
+                  // opener, which closed with it.
+                  if (focused instanceof HTMLElement && !focused.isConnected) {
+                    (backButtonRef.current ?? peopleInputRef.current)?.focus({ preventScroll: true })
+                  }
+                  onConnectionDeleted?.(gatekeeperId)
+                },
+                onFocusLost: () => backButtonRef.current?.focus({ preventScroll: true }),
+              } : undefined}
             />
           </div>
         )}

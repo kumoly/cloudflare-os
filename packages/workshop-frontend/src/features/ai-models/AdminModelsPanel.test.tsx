@@ -52,10 +52,10 @@ const ADDED: AdminModelView = {
 const GATEWAY_MODELS: GatewayModels = {
   providers: ['anthropic', 'openai'],
   providerSettings: [
-    { provider: 'anthropic', enabledBy: 'environment', needsApiToken: false },
-    { provider: 'openai', enabledBy: 'admin', needsApiToken: false },
-    { provider: 'google', needsApiToken: true },
-    { provider: 'cloudflare', needsApiToken: false },
+    { provider: 'anthropic', enabledBy: 'environment' },
+    { provider: 'openai', enabledBy: 'admin' },
+    { provider: 'google' },
+    { provider: 'cloudflare' },
   ],
   models: [SONNET, LEGACY, ADDED],
   defaultReasoning: null,
@@ -203,9 +203,16 @@ const labeledInput = (label: string) => {
   return element
 }
 
+// A select's trigger is named by its field's label, which it points to with aria-labelledby. The
+// label goes on past the field's name to mark an optional field, so it is matched as labeledInput
+// matches one: by how it starts.
 const button = (name: string, within: ParentNode = document.body) => {
-  const element = Array.from(within.querySelectorAll<HTMLButtonElement>('button'))
-    .find((b) => (b.getAttribute('aria-label') ?? b.textContent) === name)
+  const element = Array.from(within.querySelectorAll<HTMLButtonElement>('button')).find((b) => {
+    const labelledBy = b.getAttribute('aria-labelledby')
+    if (!labelledBy) return (b.getAttribute('aria-label') ?? b.textContent) === name
+    return labelledBy.split(' ').map((id) => document.getElementById(id)?.textContent ?? '').join(' ')
+      .startsWith(name)
+  })
   if (!element) throw new Error(`No button ${name}`)
   return element
 }
@@ -562,8 +569,7 @@ describe('AdminModelsPanel', () => {
         ['Cloudflare Workers AI', 'false', false],
       ])
       expect(describedBy(providerSwitch('Anthropic'))).toBe('Set by CF_AI_GATEWAY_PROVIDERS')
-      expect(describedBy(providerSwitch('Google'))).toBe(
-        'Needs CF_AI_GATEWAY_API_TOKEN: requests to this provider fail until the deployment sets it.')
+      expect(providerSwitch('Google').hasAttribute('aria-describedby')).toBe(false)
       // Above the models.
       expect(providersSection().compareDocumentPosition(row('Claude Sonnet'))
         & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()

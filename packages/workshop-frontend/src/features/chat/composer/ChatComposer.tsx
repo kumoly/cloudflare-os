@@ -15,10 +15,7 @@ import { Brain, DotsThree, File as FileIcon } from "@phosphor-icons/react";
 import { RpcStub } from "capnweb";
 import type {
   AiChatAuthorInfo,
-  CapsuleSpecifier,
-  ChatAttachmentHandle,
-  GatekeeperClient,
-  MessageFormatRef,
+  ChatMessageOptions,
   OutputFormatOffer,
   Overseer,
   SlashCommandChoice,
@@ -54,6 +51,7 @@ import ComposerAddMenu from "./ComposerAddMenu";
 import { ComposerDictationButton } from "./ComposerDictationButton";
 import { ComposerDictationStrip } from "./ComposerDictationStrip";
 import { ComposerModelSelector, type SelectedModel } from "./ComposerModelSelector";
+import { ComposerModeSelector, type ComposerMode } from "./ComposerModeSelector";
 import { useComposerDraft } from "./draft/useComposerDraft";
 import { buildComposerSubmission } from "./composerSubmission";
 import {
@@ -63,8 +61,10 @@ import {
   resolveComposerSlashCommand,
   type ComposerDocument,
 } from "./composerDocument";
-import { useComposerResources } from "./useComposerResources";
+import { useComposerResources, type CreatedCapsuleGatekeeper } from "./useComposerResources";
 import { useComposerEditorLayout } from "./useComposerEditorLayout";
+import { FocusChip } from "../../gadget-focus/FocusChip";
+import { messageFocusOf, type FocusOffer } from "../../gadget-focus/paneFocus";
 import { appendDictatedText, useComposerDictation } from "./useComposerDictation";
 import styles from "./ChatComposer.module.css";
 
@@ -85,12 +85,18 @@ const applyStateAction = <T,>(value: T, action: SetStateAction<T>): T =>
 export const ChatComposer = ({
   createCapsuleGatekeeper,
   getOverseer,
+  ownsWorkspace,
+  deferToReplacementSession,
   onSend,
+  focusOffer,
+  onFocusOfferUsed,
+  latestFocusOffer,
   isAgentActive,
   models,
   selectedModel,
   modelsLoading,
   onModelChange,
+  mode,
   pendingConsoleLogCount = 0,
   consoleLogPreview = "",
   consoleLogSeverity = "info",
@@ -114,25 +120,44 @@ export const ChatComposer = ({
   createCapsuleGatekeeper: (
     accountId: number,
     url: string,
-  ) => Promise<RpcStub<GatekeeperClient<any>> | null>;
+  ) => Promise<CreatedCapsuleGatekeeper | null>;
   /**
    * Returns an overseer stub, used by the attach modal to create gatekeepers. Can be async
    * to support lazy provisional-gadget creation on the Home page.
    */
   getOverseer: () => Promise<RpcStub<Overseer>> | RpcStub<Overseer>;
+  /** Whether the user owns the workspace, for the attach modal (see GatekeeperModal's). */
+  ownsWorkspace?: boolean;
+  /** Whether a restart replaces the session `getOverseer` returns (see useComposerResources). */
+  deferToReplacementSession?: boolean;
   onSend: (
     message: string | SlashCommandRequest,
     modelId: string | null,
-    capsules?: CapsuleSpecifier[],
-    attachments?: ChatAttachmentHandle[],
-    formats?: MessageFormatRef[],
+    options: ChatMessageOptions,
   ) => Promise<void> | void;
+  /**
+   * What the user is focused on, sent with the message unless they dismiss its chip. Offer only a
+   * focus the message's chat accepts. A slash command never carries it.
+   */
+  focusOffer?: FocusOffer;
+  /**
+   * A message was sent while `focusOffer` was this one, with its chip or without. Each offer goes
+   * with one message at most, so stop offering it: a follow-up on the same topic doesn't need it.
+   */
+  onFocusOfferUsed?: (offerId: number) => void;
+  /**
+   * The last focus offer made, offered here or not: a message sent turns down each made up to it,
+   * which a pane shown again would offer anew. `focusOffer`'s when not given.
+   */
+  latestFocusOffer?: number;
   isAgentActive: boolean;
   models: AiChatAuthorInfo[];
   selectedModel: SelectedModel;
   /** True until `models` and the model a new chat starts on have loaded. */
   modelsLoading?: boolean;
   onModelChange: (modelId: string | null) => void;
+  /** The chat's mode, or for a new chat the mode it starts in, shown beside the model. */
+  mode?: ComposerMode;
   pendingConsoleLogCount?: number;
   consoleLogPreview?: string;
   consoleLogSeverity?: "error" | "warn" | "info";
@@ -210,6 +235,11 @@ export const ChatComposer = ({
     }));
   };
   const [isSending, setIsSending] = useState(false);
+  // The focus offer the user dismissed for the message being written.
+  const [dismissedFocusOffer, setDismissedFocusOffer] = useState<number | null>(null);
+  const offeredFocus = focusOffer && focusOffer.offerId !== dismissedFocusOffer && !selectedSlashCommand
+    ? focusOffer
+    : undefined;
   // Set by Stop until the agent goes idle: a steer sent meanwhile would be refused.
   const [isStopping, setIsStopping] = useState(false);
   if (isStopping && !isAgentActive) setIsStopping(false);
@@ -272,17 +302,20 @@ export const ChatComposer = ({
     scanAt: scanForResourceUrl,
   } = useComposerResources({
     createCapsuleGatekeeper,
+    getOverseer,
+    deferToReplacementSession,
     getDocumentSnapshot,
     commitDocumentEdit,
     capsuleTokenText: (description, vendorId) =>
       (vendorId && vendorBranding.get(vendorId)?.logoUrl ? CAPSULE_LOGO_SLOT : "") +
       description.title,
     onConnectionCreated: () => connectionCreatedRef.current(),
-    onSelectionRequest: (selection, documentRevision) => {
+    onSelectionRequest: (selection, documentRevision, options) => {
       requestAnimationFrame(() => {
         if (getDocumentSnapshot().documentRevision !== documentRevision) return;
         const textarea = composerTextareaRef.current;
         if (!textarea) return;
+        if (options?.ifFocused && document.activeElement !== textarea) return;
         textarea.focus();
         textarea.setSelectionRange(selection.start, selection.end);
         syncPickerCaret(selection.end);
@@ -572,11 +605,18 @@ export const ChatComposer = ({
       const { message, capsules: capsuleSpecifiers, formats: formatRefs } =
         submissionResult.submission;
 
-      await onSend(message, selectedModel?.id ?? null,
-          capsuleSpecifiers,
-          readyAttachments.length ? readyAttachments : undefined,
-          formatRefs);
+      await onSend(message, selectedModel?.id ?? null, {
+        capsules: capsuleSpecifiers,
+        attachments: readyAttachments.length ? readyAttachments : undefined,
+        formats: formatRefs,
+        focus: offeredFocus && typeof message === "string" ? messageFocusOf(offeredFocus.focus) : undefined,
+      });
       clearSentAttachments(attachmentsSnapshot);
+      // The offers made by the time it was sent were this message's, sent or dismissed; one that
+      // arrived meanwhile still stands. A slash command never carries the focus (its chip is
+      // hidden), so it leaves the offers be.
+      const spent = latestFocusOffer ?? focusOffer?.offerId;
+      if (spent !== undefined && typeof message === "string") onFocusOfferUsed?.(spent);
       if (!completeDraftSend(draftSend)) return;
       replaceComposerDocument({ text: "", capsules: [], formats: [], command: null });
     } finally {
@@ -813,6 +853,19 @@ export const ChatComposer = ({
           disabled={isSending}
           onRemove={removeAttachment}
         />
+        {offeredFocus && (
+          <div className="flex px-3 pt-2.5">
+            <FocusChip
+              focus={offeredFocus.focus}
+              disabled={isSending}
+              onDismiss={() => {
+                setDismissedFocusOffer(offeredFocus.offerId);
+                // The button goes away with the chip, so keyboard focus moves on to the message.
+                composerTextareaRef.current?.focus();
+              }}
+            />
+          </div>
+        )}
         {/* Textarea */}
         <div className="relative px-4 pb-2.5 pt-3">
           {slashCommandPicker.popup}
@@ -1022,8 +1075,10 @@ export const ChatComposer = ({
           />
         )}
 
-        {/* Footer row: add, voice typing, and options left; model and send right */}
-        <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5">
+        {/* Footer row: add, voice typing, and options left; mode, model and send right. In the
+            narrowest pane the right side, which the model name gives way to first, cannot fit
+            beside the left with both Stop and Send showing, so it wraps to a line of its own. */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 pb-1.5">
           <div className="flex shrink-0 items-center gap-1.5">
             <ComposerAddMenu
               anchorRef={promptCardRef}
@@ -1091,7 +1146,8 @@ export const ChatComposer = ({
           </div>
 
           {/* Right actions */}
-          <div className="ml-auto flex min-w-0 flex-shrink items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 flex-1 basis-[13rem] items-center justify-end gap-1.5">
+              {mode && <ComposerModeSelector {...mode} />}
               <ComposerModelSelector
                 models={models}
                 selectedModel={selectedModel}
@@ -1153,6 +1209,7 @@ export const ChatComposer = ({
         initialResourceTypeId={attachModalPrefill?.resolution.resourceTypeId}
         initialResourceUrlPattern={attachModalPrefill?.resolution.resourceUrlPattern}
         initialAccountId={attachModalPrefill?.resolution.accountId}
+        ownsWorkspace={ownsWorkspace}
       />
     </div>
   );

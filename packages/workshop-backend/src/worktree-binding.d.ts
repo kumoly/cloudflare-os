@@ -147,15 +147,40 @@ export interface Worktree {
    * Returns results in the format `grep -n` would return, intended to be viewed by a human or
    * agent. This format is useful if you just intend to console.log() it. Do not try to parse this
    * format; if you intend to operate on the result programmatically, use `structuredGrep()`
-   * instead.
+   * instead. At most about 1 MiB of matching lines is returned, with a note of how many more
+   * there were. A line over a million characters is not searched, and is noted instead.
    */
   grep(pattern: RegExp, path?: string | Array<string>): Promise<string>;
 
   /**
    * Like grep but returns a structured format useful for analyzing in code. The files `grep()`
-   * would skip with a note are reported in `errors`.
+   * would skip with a note are reported in `errors`. Throws if the matching lines would come to
+   * more than about 1 MiB: narrow the pattern or the path.
    */
   structuredGrep(pattern: RegExp, path?: string | Array<string>): Promise<StructuredGrepResult>;
+
+  // ---------------------------------------------------------------------------
+  // Submodule operations
+  //
+  // A submodule is a gitlink: a path that pins a commit of another repository. These operations
+  // change only the pointer. The child repository is never fetched, read or modified, and
+  // `.gitmodules` is an ordinary file: when you add, move or delete a submodule, edit its
+  // `[submodule "<name>"]` section (`path`, `url`) with `readFile()`/`writeFile()` yourself.
+
+  /** List the worktree's gitlinks, ordered by path. */
+  listSubmodules(): Promise<WorktreeSubmoduleEntry[]>;
+
+  /**
+   * Pin the submodule at `path` to `commitId`, the child commit's full ID (40 lowercase hex
+   * digits; it need not be known here). Creates the gitlink if the path holds nothing, and
+   * throws if it holds anything else: delete a file first, and a directory's files, which must
+   * also be accepted before its path is free. To move a submodule, delete it and set it at
+   * the new path.
+   */
+  setSubmodule(path: string, commitId: string): Promise<void>;
+
+  /** Delete the gitlink at `path`, leaving the path free; throws if no gitlink is there. */
+  deleteSubmodule(path: string): Promise<void>;
 
   // ---------------------------------------------------------------------------
   // Git operations
@@ -176,8 +201,9 @@ export interface Worktree {
    * e.g. the worktree's base commit to see everything changed since it was created.
    *
    * Returns the diff in a format similar to `git diff`. An empty string means no differences.
-   * Paths that cannot be rendered as text (binary files, symlinks, submodules)
-   * contribute a note instead of a diff.
+   * Submodule pointer changes show their old and new commit IDs, without reading child files.
+   * Paths that cannot be rendered as text (binary files and symlinks) contribute a note
+   * instead of a diff.
    *
    * This format is intended to be viewed by a human or agent. Do not try to parse it; if you
    * intend to operate on the result programmatically, use `structuredDiff()` instead.
@@ -185,8 +211,8 @@ export interface Worktree {
   diff(commitId?: string): Promise<string>;
 
   /**
-   * Like diff but returns a structured format useful for analyzing in code. The paths `diff()`
-   * would render as a note are reported in `errors`.
+   * Like diff but returns a structured format useful for analyzing in code. Submodule pointer
+   * changes appear in `submodules`; paths `diff()` would render as a note appear in `errors`.
    */
   structuredDiff(commitId?: string): Promise<StructuredDiffResult>;
 
@@ -194,6 +220,14 @@ export interface Worktree {
   // - merge?
   // - soft reset? (hard reset is better-accomplished by creating a new worktree)
 }
+
+/** One gitlink of a `listSubmodules()` result. */
+export type WorktreeSubmoduleEntry = {
+  /** Full path from the worktree root. */
+  path: string;
+  /** The pinned child commit's full ID (40 lowercase hex digits). */
+  commitId: string;
+};
 
 /** One entry of a `listFiles()` result. */
 export type WorktreeFileEntry = {
@@ -204,9 +238,9 @@ export type WorktreeFileEntry = {
    * What the entry is. "file" and "executable" are regular files -- readable and editable, and an
    * edited executable keeps its executable bit. "dir" is a directory.
    *
-   * As of this writing, operating on "symlink" and "submodule" entries is not yet supported. File
-   * operations on them throw a descriptive error (naming the symlink's target or the submodule's
-   * pinned commit), and searches skip them. This will change in the future.
+   * File operations on symlinks and submodules throw a descriptive error naming the target,
+   * and searches skip them. Use the submodule operations to change a gitlink; open a separate
+   * worktree through an independently connected repository to read or edit a child's files.
    */
   kind: "file" | "executable" | "dir" | "symlink" | "submodule";
 };
@@ -252,11 +286,24 @@ export type StructuredDiffResult = {
    */
   files: DiffFile[];
 
+  /** Submodule pointer changes, ordered by path; never includes child file contents. */
+  submodules: DiffSubmodule[];
+
   /**
-   * Paths that differ but could not be diffed as text: symlinks, submodules, and binary
+   * Paths that differ but could not be diffed as text: symlinks and binary
    * content (on either side).
    */
   errors: DiffFileError[];
+};
+
+/** One changed gitlink; a move is reported as a removal at the old path and an addition. */
+export type DiffSubmodule = {
+  /** Full path from the worktree root. */
+  path: string;
+  /** The previously pinned commit; absent when the gitlink was added. */
+  oldCommitId?: string;
+  /** The newly pinned commit; absent when the gitlink was removed. */
+  newCommitId?: string;
 };
 
 /** One path reported by `structuredDiff()` as impossible to diff. */

@@ -40,8 +40,7 @@ afterAll(async () => {
 });
 
 /** The Workshop's refusal at admission, for a reported subresource the account can't read. */
-const DENIED =
-    "This account can't access some of the data this workspace read through this service.";
+const DENIED = "Your account can't access some of the data read from this resource.";
 /** The Workshop's refusal of a read, for a reported subresource a collaborator can't read. */
 const READ_REFUSED = "blocked because it contains data that a current collaborator";
 
@@ -341,7 +340,7 @@ async function installServer(ws: Workspace, gadgetId: WorkpieceId, server: strin
   if (summary?.type !== "gadget" || summary.commitId === undefined) {
     throw new Error("The new gadget has no committed head");
   }
-  const chatId = await ws.overseer.newChat("Implement the server", null);
+  const chatId = await ws.overseer.newChat("Implement the server", null, "auto");
   await ws.overseer.submitCodeChange(chatId, {
     generation: 0, revision: 0, clientId: "observer-subresources", seq: 1,
     pins: [{ gadgetId, baseCommit: summary.commitId }],
@@ -421,6 +420,35 @@ it.concurrent("a gadget's reported reads enforce use collaborator admission and 
   expect((await collaboratorOpens(viewer, ws.gadgetId, gadgetId)).error?.message)
       .toContain(DENIED);
   expect(await observerEvents(url)).toContainEqual(expect.objectContaining({ type: "add" }));
+});
+
+it.concurrent("drawing a connection records its reads against no gadget a use collaborator holds",
+    async () => {
+  using publicApi = connect(harness.url);
+  using ws = await newWorkspace(publicApi);
+  const url = freshThingUrl("drawn");
+  await reportSubresources(url);
+  using reporting = await ws.overseer.newGatekeeper(ws.account.id, url);
+  if (!reporting) throw new Error("Failed to create the reporting connection");
+  using gadget = await newReadingGadget(ws, await reporting.getId(), "Bound Gadget", "BOUND_GADGET");
+  const gadgetId = await gadget.getId();
+  using viewer = await addCollaborator(ws, { gadgetId });
+  await setSubresourceAccess(viewer.label, url, "drawn-secret", false);
+
+  // The connection draws itself: what it reads is its own, which the viewer's gadget never held.
+  using drawn = await reporting.connectToGadget() as RpcStub<TestSession>;
+  expect(await drawn.readValue(false, false, undefined, ["drawn-secret"])).toBe(42);
+  expect((await collaboratorOpens(viewer, ws.gadgetId, gadgetId)).error).toBeUndefined();
+  // It is recorded all the same, and someone building the workspace is checked against it.
+  using builder = await addCollaborator(ws);
+  await setSubresourceAccess(builder.label, url, "drawn-secret", false);
+  expect((await collaboratorOpens(builder, ws.gadgetId)).error?.message).toContain(DENIED);
+
+  // The same read through a session of the connection is the workspace's, which every gadget
+  // includes, and locks the viewer out of theirs.
+  using session = await reporting.openSession() as RpcStub<TestSession>;
+  expect(await session.readValue(false, false, undefined, ["drawn-secret"])).toBe(42);
+  expect((await collaboratorOpens(viewer, ws.gadgetId, gadgetId)).error?.message).toContain(DENIED);
 });
 
 it.concurrent("a collaborator granted one gadget is listed, verified, and revoked for it alone",

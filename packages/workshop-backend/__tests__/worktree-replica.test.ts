@@ -1,4 +1,4 @@
-import {describe, expect, it} from "vitest";
+import {describe, expect, it, vi} from "vitest";
 import {env, RpcStub, RpcTarget} from "cloudflare:workers";
 import {runInDurableObject} from "cloudflare:test";
 import type {OverseerDurableObject} from "./test-worker";
@@ -7,6 +7,7 @@ import {createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type Trans
 import {buildPackStream, concatBytes, decodePackStream, encodeGitTree, gitObjectOid, parseGitTree,
   type PackableObject} from "../src/git-codec";
 import {runAgent} from "../src/agent";
+import {MAX_WHOLE_TEXT_BYTES, MAX_WHOLE_TEXT_LINES} from "../src/git-cache";
 import {byteStream} from "./git-cache-fixtures";
 import {deflateSync} from "node:zlib";
 import type {GitPullTransfer} from "@gadgets/workshop-shared/gatekeeper";
@@ -18,7 +19,7 @@ const testEnv = env as Cloudflare.Env & {
 type Impl = OverseerDurableObject["impl"];
 const author = {type: "agent" as const, id: "test", name: "Test"};
 async function setup(impl: Impl) {
-  impl.storage.chatMeta.put({id: 1, title: "Mounted worktree", started: new Date(), lastActive: new Date()});
+  impl.storage.chatMeta.put({id: 1, title: "Mounted worktree", mode: "auto", started: new Date(), lastActive: new Date()});
   const commit = await impl.gitCache.writeFilesAsCommit(new Map([
     ["a.txt", "abc"], ["untouched.txt", "base"], ["raw.bin", "\0binary\xff"],
   ]), {parents: [], author: {name: "Test", email: "test@example.com"}, message: "Base", timestamp: new Date(0)});
@@ -292,6 +293,9 @@ type Replicator = {
 type Binding = {
   readFile(path: string): Promise<string>;
   writeFile(path: string, text: string): Promise<void>;
+  deleteFile(path: string): Promise<void>;
+  setSubmodule(path: string, commitId: string): Promise<void>;
+  listSubmodules(): Promise<{path: string; commitId: string}[]>;
   getReplicator(): Promise<Replicator>;
 };
 type Code = (repo: Binding, replicator: Replicator, queue: Queue, executionId: string) => Promise<string | void>;
@@ -301,7 +305,7 @@ const enc = (value: string) => new TextEncoder().encode(value);
 async function withCommands(test: (impl: Impl, id: number, base: string) => Promise<void>, name?: string) {
   await runInDurableObject(testEnv.TEST_OVERSEER.getByName(name ?? crypto.randomUUID()), async instance => {
     const impl = instance.impl;
-    impl.storage.chatMeta.put({id: 1, title: "Chat", started: new Date(0), lastActive: new Date(0)});
+    impl.storage.chatMeta.put({id: 1, title: "Chat", mode: "auto", started: new Date(0), lastActive: new Date(0)});
     const base = await impl.gitCache.writeFilesAsCommit(new Map(Object.entries(BASE)),
       {parents: [], author: {name: "Test", email: "test@example.com"}, message: "Base", timestamp: new Date(0)});
     const {id} = await impl.createWorktree("Repo", 1, base);
@@ -521,6 +525,122 @@ describe("worktree commands", () => {
     expect(await treeFiles(impl, result.tree)).toMatchObject({"a.txt": text});
     expect(output).toContain("merged with concurrent edits, with conflicts in: a.txt");
     expect(output).toContain("in REPO");
+  }));
+
+  // Taking one side whole, as for a binary file, would drop the other's edit of a text file.
+  it("refuses to merge a text file too large to merge, keeping the worktree's edit", () => withCommands(async (impl, id) => {
+    const rows = "a row\n".repeat(Math.ceil((MAX_WHOLE_TEXT_BYTES + 1) / 6));
+    let refused!: string, kept!: string;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        // Too large to write as text, so written as bytes, as an upload is.
+        await repo.writeBytes("big.csv", enc(rows));
+        const snapshot = await replicator.snapshot(queue);
+        await repo.writeBytes("big.csv", enc(`${rows}workspace\n`));
+        const command = await commandResult(impl, snapshot.tree, {"big.csv": `command\n${rows}`});
+        refused = await replicator.submit(queue, snapshot.tree, command.tree, command.pack())
+          .then(() => "", (error: Error) => error.message);
+        const end = rows.length;
+        kept = await new Response(await repo.readBytes("big.csv", {offset: end, length: 10})).text();
+        return "ran";
+      },
+    });
+    await turn(impl, [[execute("command")]]);
+    expect(refused).toMatch("can't be merged with the worktree's concurrent edits to big.csv: " +
+      "it is too large to merge as text");
+    expect(kept).toBe("workspace\n");
+  }));
+
+  // A file of short lines takes many times its bytes once split into lines to merge.
+  it("refuses to merge more lines than a merge holds, keeping the worktree's edit", () => withCommands(async (impl, id) => {
+    const rows = "1\n".repeat(200_000);
+    let refused!: string, kept!: string;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        await repo.writeBytes("ones.csv", enc(rows));
+        const snapshot = await replicator.snapshot(queue);
+        await repo.writeBytes("ones.csv", enc(`${rows}2\n`));
+        const command = await commandResult(impl, snapshot.tree, {"ones.csv": `0\n${rows}`});
+        refused = await replicator.submit(queue, snapshot.tree, command.tree, command.pack())
+          .then(() => "", (error: Error) => error.message);
+        kept = await new Response(await repo.readBytes("ones.csv", {offset: rows.length, length: 2})).text();
+        return "ran";
+      },
+    });
+    await turn(impl, [[execute("command")]]);
+    expect(refused).toMatch("concurrent edits to ones.csv: it is too large to merge as text");
+    expect(kept).toBe("2\n");
+  }));
+
+  // Only one side changed the content, so nothing needs reading as text, however large: the
+  // workspace's edit and the command's chmod both survive.
+  it.each([
+    ["text too large to merge", "1\n".repeat(MAX_WHOLE_TEXT_LINES + 1)],
+    ["binary", "\0".repeat(1000)],
+  ])("merges a mode-only change with a concurrent edit of a %s file", (_, base) => withCommands(async (impl, id) => {
+    let result!: State, output!: string;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        await repo.writeBytes("data.csv", enc(base));
+        const snapshot = await replicator.snapshot(queue);
+        await repo.writeBytes("data.csv", enc(`${base}edited\n`));
+        const command = await commandResult(impl, snapshot.tree, {"data.csv": {mode: "100755", text: base}});
+        result = await replicator.submit(queue, snapshot.tree, command.tree, command.pack());
+        output = await new Response(await repo.readBytes("data.csv", {offset: base.length, length: 7})).text();
+        return "ran";
+      },
+    });
+    expect(await turn(impl, [[execute("command")]])).toEqual(["ran"]);
+    expect(output).toBe("edited\n");
+    const entry = parseGitTree(impl.gitCache.readLocalObject(result.tree)!.payload).find(entry => entry.name === "data.csv")!;
+    expect(entry.mode).toBe("100755");
+  }));
+
+  // Past the merge's line budget, but neither needs a text merge: identical rewrites take that
+  // content, and an edit against a deletion keeps the edit, as the text merge would.
+  it.each([
+    ["rewrite to the same content, with a chmod", (rows: string) => ({workspace: `${rows}same\n`,
+      command: {mode: "100755", text: `${rows}same\n`}, kept: "same\n", conflict: false})],
+    ["deletion of a file the workspace edits", (rows: string) => ({workspace: `${rows}edited\n`,
+      command: null, kept: "edited\n", conflict: true})],
+  ] as const)("merges a %s without reading it as text", (_, sides) => withCommands(async (impl, id) => {
+    const rows = "1\n".repeat(300_000);
+    const {workspace, command, kept, conflict} = sides(rows);
+    let tail!: string;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        await repo.writeBytes("ones.csv", enc(rows));
+        const snapshot = await replicator.snapshot(queue);
+        await repo.writeBytes("ones.csv", enc(workspace));
+        const result = await commandResult(impl, snapshot.tree, {"ones.csv": command});
+        await replicator.submit(queue, snapshot.tree, result.tree, result.pack());
+        tail = await new Response(await repo.readBytes("ones.csv", {offset: rows.length, length: kept.length})).text();
+        return "ran";
+      },
+    });
+    const [output] = await turn(impl, [[execute("command")]]);
+    expect(tail).toBe(kept);
+    expect(output.includes("with conflicts in: ones.csv")).toBe(conflict);
+  }));
+
+  // Too large to read as text, but binary, so it merges as binary files do.
+  it("merges a binary file too large to read as text as binary", () => withCommands(async (impl, id) => {
+    const big = new Uint8Array(MAX_WHOLE_TEXT_BYTES + 1);
+    let result!: string;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        await repo.writeBytes("big.bin", big);
+        const snapshot = await replicator.snapshot(queue);
+        await repo.writeBytes("big.bin", enc("\0workspace"));
+        const command = await commandResult(impl, snapshot.tree, {"big.bin": "\0command"});
+        await replicator.submit(queue, snapshot.tree, command.tree, command.pack());
+        result = await new Response(await repo.readBytes("big.bin")).text();
+        return "ran";
+      },
+    });
+    const [output] = await turn(impl, [[execute("command")]]);
+    expect(result).toBe("\0command");
+    expect(output).toContain("merged with concurrent edits, with conflicts in: big.bin");
   }));
 
   it("builds a submission on an earlier one's tree, even while that one is still merging", () => withCommands(async (impl, id) => {
@@ -883,7 +1003,71 @@ describe("worktree commands", () => {
     expect(await turn(impl, [[read("b.txt")]])).toEqual(["edited\n"]);
   }));
 
-  it("refuses symlinks, .git entries and their aliases, and missing objects", () => withCommands(async (impl, id) => {
+  it("keeps a submodule the code set while a command ran, unless the command changed its path", () => withCommands(async (impl, id) => {
+    const link = "2".repeat(40);
+    let refused: unknown;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        const snapshot = await replicator.snapshot(queue);
+        await repo.setSubmodule("lib/dep", link);
+        const command = await commandResult(impl, snapshot.tree, {"b.txt": "formatted\n"});
+        await replicator.submit(queue, snapshot.tree, command.tree, command.pack());
+        // A second command, from the same snapshot, that made a file where the submodule now is.
+        const clash = await commandResult(impl, snapshot.tree, {"lib/dep": "a file\n"});
+        refused = await replicator.submit(queue, snapshot.tree, clash.tree, clash.pack()).catch((error: Error) => error.message);
+      },
+    });
+    await turn(impl, [[execute("command")]]);
+    expect(refused).toMatch(/edits to lib\/dep, where a submodule was set or deleted/);
+    const [pin] = pins(impl);
+    expect(await impl.gitCache.pathEntryAtCommit(pin.baseCommit, "lib/dep")).toMatchObject({kind: "submodule", oid: link});
+    expect(await turn(impl, [[read("b.txt")]])).toEqual(["formatted\n"]);
+  }));
+
+  it("checks a submodule's path again when a submission re-roots the worktree meanwhile", () => withCommands(async (impl, id) => {
+    let refused: unknown, file: unknown;
+    runCode(impl, id, {
+      command: async (repo, replicator, queue) => {
+        const snapshot = await replicator.snapshot(queue);
+        const command = await commandResult(impl, snapshot.tree, {"lib/dep": "a file the command made\n"});
+        // The submission lands while setSubmodule() reads the path's entry in the base.
+        const cache = impl.gitCache;
+        const lookup = vi.spyOn(cache, "pathEntryAtCommit").mockImplementationOnce(async (commit, path) => {
+          await replicator.submit(queue, snapshot.tree, command.tree, command.pack());
+          return Object.getPrototypeOf(cache).pathEntryAtCommit.call(cache, commit, path);
+        });
+        refused = await repo.setSubmodule("lib/dep", "2".repeat(40)).catch((error: Error) => error.message);
+        lookup.mockRestore();
+        file = await repo.readFile("lib/dep");
+      },
+    });
+    await turn(impl, [[execute("command")]]);
+    expect(refused).toMatch(/lib\/dep already exists and is not a submodule/);
+    expect(file).toBe("a file the command made\n");
+  }));
+
+  it("leaves a path as the code wrote it while a read of its base text was in flight", () => withCommands(async (impl, id) => {
+    const link = "2".repeat(40);
+    let read: unknown, submodules: unknown;
+    runCode(impl, id, {
+      command: async repo => {
+        // The file becomes a submodule while readFile() fetches its text from the base.
+        const fetch = vi.spyOn(impl, "readFileAtCommit").mockImplementationOnce(async (commit, path, options) => {
+          await repo.deleteFile("b.txt");
+          await repo.setSubmodule("b.txt", link);
+          return Object.getPrototypeOf(impl).readFileAtCommit.call(impl, commit, path, options);
+        });
+        read = await repo.readFile("b.txt").catch((error: Error) => error.message);
+        fetch.mockRestore();
+        submodules = await repo.listSubmodules();
+      },
+    });
+    await turn(impl, [[execute("command")]]);
+    expect(read).toMatch(/b\.txt is a submodule/);
+    expect(submodules).toEqual([{path: "b.txt", commitId: link}]);
+  }));
+
+  it("refuses symlinks, .git entries and their aliases, directories Git keeps for files, and missing objects", () => withCommands(async (impl, id) => {
     const refused: unknown[] = [];
     runCode(impl, id, {
       command: async (repo, replicator, queue) => {
@@ -893,6 +1077,9 @@ describe("worktree commands", () => {
           packedResult(impl, snapshot.tree, treeWithFile(impl, snapshot.tree, "sub/.GIT", "x\n")),
           // Names that HFS+ (which ignores some invisible characters) or NTFS take for `.git`.
           ...[".git\u200c/config", "git~1/config", ".git. /config"].map(path =>
+            packedResult(impl, snapshot.tree, treeWithFile(impl, snapshot.tree, path, "x\n"))),
+          // Directories named as the files Git requires to be blobs.
+          ...["sub/.gitattributes/x", "GITMOD~1/x"].map(path =>
             packedResult(impl, snapshot.tree, treeWithFile(impl, snapshot.tree, path, "x\n")))]) {
           refused.push(await replicator.submit(queue, snapshot.tree, command.tree, command.pack()).catch((error: Error) => error.message));
         }
@@ -911,7 +1098,10 @@ describe("worktree commands", () => {
     await turn(impl, [[execute("command")]]);
     expect(refused).toEqual([expect.stringMatching(/symlinks and submodules/), expect.stringMatching(/\.git entry/),
       expect.stringMatching(/\.git entry/), ...[".git\u200c", "git~1", ".git. "].map(name =>
-        expect.stringContaining(`name Git reserves for one (${JSON.stringify(name)})`)), expect.stringMatching(/neither in its pack nor in its base/),
+        expect.stringContaining(`name Git reserves for one (${JSON.stringify(name)})`)),
+      expect.stringContaining(`for the .gitattributes file, so it can't be a directory`),
+      expect.stringContaining(`for the .gitmodules file, so it can't be a directory`),
+      expect.stringMatching(/neither in its pack nor in its base/),
       expect.stringMatching(/is malformed/)]);
     expect(pins(impl)).toEqual([]);
   }));
