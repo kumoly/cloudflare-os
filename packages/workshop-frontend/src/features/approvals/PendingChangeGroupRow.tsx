@@ -76,14 +76,14 @@ export const PendingChangeGroupRow = ({
 
   return (
     <div className="@container border-t border-kumo-line/70 first:border-t-0">
-      <div className="relative flex items-center gap-2.5 px-3.5 py-2">
+      <div className="relative flex items-center gap-2.5 px-3.5 py-2 @max-xs:gap-1.5">
         {/* The whole row opens the group, the caret after the preview button included: the
             button's own box ends before them, so its click target is stretched over the row. */}
         <button
           type="button"
           onClick={onToggle}
           aria-expanded={open}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left @max-xs:gap-1.5 after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring"
         >
           <GatekeeperIcon
             vendorId={vendorId}
